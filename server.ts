@@ -237,16 +237,28 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
   res.status(401).json({ error: '此操作仅限管理员，请先在右上角点击“管理员登录”。' });
 }
 
+function isHttpsRequest(req?: Request): boolean {
+  if (!req) return true;
+  if (req.secure) return true;
+  const xfProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  return xfProto.includes('https');
+}
+
 function setIframeCookie(res: Response, name: string, value: string, maxAgeMs = 14 * 24 * 60 * 60 * 1000): void {
   const maxAgeSec = Math.floor(maxAgeMs / 1000);
-  res.append(
-    'Set-Cookie',
-    `${name}=${encodeURIComponent(value)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`
-  );
+  const secure = isHttpsRequest(res.req);
+  const attrs = secure
+    ? `Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`
+    : `Path=/; Max-Age=${maxAgeSec}; HttpOnly; SameSite=Lax`;
+  res.append('Set-Cookie', `${name}=${encodeURIComponent(value)}; ${attrs}`);
 }
 
 function clearIframeCookie(res: Response, name: string): void {
-  res.append('Set-Cookie', `${name}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`);
+  const secure = isHttpsRequest(res.req);
+  const attrs = secure
+    ? 'Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned'
+    : 'Path=/; Max-Age=0; HttpOnly; SameSite=Lax';
+  res.append('Set-Cookie', `${name}=; ${attrs}`);
 }
 
 function assertSafeExternalUrl(rawUrl: string): URL {
@@ -623,6 +635,7 @@ function buildGeminiContents(messages: IncomingChatMessage[]): Array<{ role: str
 
 async function createServer() {
   const app = express();
+  app.set('trust proxy', true);
   app.use(express.json({ limit: '35mb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -739,8 +752,8 @@ async function createServer() {
       requireLoginGate: store.requireLoginGate,
       hasAdminPassword: hasAnyAdminPassword().hasPassword,
       message: store.requireLoginGate
-        ? '已开启全站访问限制：未登录管理员将看到登录拦截界面'
-        : '已关闭全站访问限制：普通访客可直接进入编程、绘图与对话区',
+        ? '已关闭普通用户免登录权限：仅管理员登录后可使用'
+        : '已开启普通用户免登录权限：普通用户可免登录使用编程与绘图',
     });
   });
 
@@ -3446,7 +3459,7 @@ User prompt: ${finalPrompt}`,
     }
   });
 
-  // Save AI-generated code directly from Chat to a connected Connector (WebDAV / Alist / OneDrive / Google Drive / Webhook)
+  // Save AI-generated single snippet or full multi-file project + ZIP to a connected Connector
   app.post('/api/connectors/save-code', requireAdmin, async (req, res) => {
     const {
       connectorId,
@@ -3454,18 +3467,51 @@ User prompt: ${finalPrompt}`,
       targetDir = '',
       code = '',
       lang = 'text',
+      files,
+      zipBase64 = '',
+      zipFilename = '',
+      recipientEmail = '',
+      subject = '',
       conversationTitle = '',
     } = req.body as {
       connectorId: string;
       filename?: string;
       targetDir?: string;
-      code: string;
+      code?: string;
       lang?: string;
+      files?: Array<{ path: string; code: string; lang?: string }>;
+      zipBase64?: string;
+      zipFilename?: string;
+      recipientEmail?: string;
+      subject?: string;
       conversationTitle?: string;
     };
 
-    if (!connectorId || !code) {
-      res.status(400).json({ error: '缺少 connectorId 或代码内容' });
+    const sanitizeRelPath = (rawPath: string): string => {
+      const segs = String(rawPath || '')
+        .replace(/\\/g, '/')
+        .split('/')
+        .map((s) => s.replace(/[:*?"<>|]/g, '_').trim())
+        .filter((s) => s && s !== '.' && s !== '..');
+      return segs.join('/') || `file-${Date.now()}.txt`;
+    };
+
+    const normalizedFiles =
+      Array.isArray(files) && files.length > 0
+        ? files
+            .filter((f) => f && typeof f.code === 'string')
+            .slice(0, 60)
+            .map((f) => ({
+              path: sanitizeRelPath(f.path),
+              code: f.code,
+              lang: f.lang || 'text',
+            }))
+        : code
+        ? [{ path: sanitizeRelPath(filename), code, lang }]
+        : [];
+
+    if (!connectorId || (normalizedFiles.length === 0 && !zipBase64)) {
+      res.status(400).json({ error: '缺少 connectorId 或项目代码/压缩包内容' });
       return;
     }
 
@@ -3476,97 +3522,267 @@ User prompt: ${finalPrompt}`,
       return;
     }
 
-    const cleanFile = filename.replace(/[/\\:*?"<>|]/g, '_').replace(/^\.+/, '') || `snippet-${Date.now()}.txt`;
+    const cleanFile = normalizedFiles[0]?.path.split('/').pop() || filename.replace(/[/\\:*?"<>|]/g, '_').replace(/^\.+/, '') || `snippet-${Date.now()}.txt`;
     const baseDir = (targetDir || conn.extraConfig || 'bcai-code')
       .split('/')
       .map((seg: string) => seg.trim())
       .filter((seg: string) => seg && seg !== '.' && seg !== '..')
       .join('/');
-    const relPath = baseDir ? `${baseDir}/${cleanFile}` : cleanFile;
+    const joinRel = (p: string) => (baseDir ? `${baseDir}/${p}` : p);
+    const firstRelPath = joinRel(normalizedFiles[0]?.path || cleanFile);
+    const safeZipName = sanitizeRelPath(zipFilename || `bcai-project-${Date.now().toString().slice(-6)}.zip`).split('/').pop() || 'bcai-project.zip';
 
     try {
       if (conn.presetKey === 'webdav') {
         assertSafeExternalUrl(conn.endpoint);
-        const putUrl = `${String(conn.endpoint).replace(/\/+$/, '')}/${relPath.split('/').map(encodeURIComponent).join('/')}`;
-        const headers: Record<string, string> = { 'content-type': 'text/plain; charset=utf-8' };
+        const baseUrl = String(conn.endpoint).replace(/\/+$/, '');
+        const authHeaders: Record<string, string> = {};
         if (conn.usernameOrId && conn.secretToken) {
-          headers.authorization = `Basic ${Buffer.from(`${conn.usernameOrId}:${conn.secretToken}`).toString('base64')}`;
+          authHeaders.authorization = `Basic ${Buffer.from(`${conn.usernameOrId}:${conn.secretToken}`).toString('base64')}`;
         } else if (conn.secretToken) {
-          headers.authorization = `Bearer ${conn.secretToken}`;
+          authHeaders.authorization = `Bearer ${conn.secretToken}`;
         }
-        const r = await fetch(putUrl, { method: 'PUT', headers, body: code });
-        if (!r.ok && r.status !== 201 && r.status !== 204) {
-          throw new Error(`WebDAV 上传失败 (HTTP ${r.status})`);
+
+        const ensuredDirs = new Set<string>();
+        const ensureWebdavParentDirs = async (rel: string) => {
+          const parts = rel.split('/');
+          parts.pop();
+          let acc = '';
+          for (const part of parts) {
+            acc = acc ? `${acc}/${part}` : part;
+            if (ensuredDirs.has(acc)) continue;
+            ensuredDirs.add(acc);
+            const dirUrl = `${baseUrl}/${acc.split('/').map(encodeURIComponent).join('/')}/`;
+            await fetch(dirUrl, { method: 'MKCOL', headers: authHeaders }).catch(() => undefined);
+          }
+        };
+
+        const uploaded: string[] = [];
+        for (const f of normalizedFiles) {
+          const rel = joinRel(f.path);
+          await ensureWebdavParentDirs(rel);
+          const putUrl = `${baseUrl}/${rel.split('/').map(encodeURIComponent).join('/')}`;
+          const r = await fetch(putUrl, {
+            method: 'PUT',
+            headers: { ...authHeaders, 'content-type': 'text/plain; charset=utf-8' },
+            body: f.code,
+          });
+          if (!r.ok && r.status !== 201 && r.status !== 204) {
+            throw new Error(`WebDAV 上传 ${f.path} 失败 (HTTP ${r.status})`);
+          }
+          uploaded.push(`/${rel}`);
         }
-        res.json({ ok: true, connectorName: conn.name, targetPath: relPath, message: `已写入 WebDAV：/${relPath}` });
+        if (zipBase64) {
+          const zipRel = joinRel(safeZipName);
+          await ensureWebdavParentDirs(zipRel);
+          const putUrl = `${baseUrl}/${zipRel.split('/').map(encodeURIComponent).join('/')}`;
+          const zipBuf = Buffer.from(zipBase64, 'base64');
+          const r = await fetch(putUrl, {
+            method: 'PUT',
+            headers: { ...authHeaders, 'content-type': 'application/zip' },
+            body: zipBuf,
+          });
+          if (!r.ok && r.status !== 201 && r.status !== 204) {
+            throw new Error(`WebDAV 上传压缩包失败 (HTTP ${r.status})`);
+          }
+          uploaded.push(`/${zipRel}`);
+        }
+        res.json({
+          ok: true,
+          connectorName: conn.name,
+          targetPath: uploaded[0] || firstRelPath,
+          uploadedPaths: uploaded,
+          message:
+            uploaded.length > 1
+              ? `已将 ${uploaded.length} 项文件/压缩包写入 WebDAV：/${baseDir || ''}`
+              : `已写入 WebDAV：${uploaded[0]}`,
+        });
         return;
       }
 
       if (conn.presetKey === 'alist') {
         assertSafeExternalUrl(conn.endpoint);
         const putUrl = `${String(conn.endpoint).replace(/\/+$/, '')}/api/fs/put`;
-        const headers: Record<string, string> = {
-          'content-type': 'text/plain; charset=utf-8',
-          'file-path': encodeURIComponent(`/${relPath}`),
-        };
-        if (conn.secretToken) headers.authorization = conn.secretToken;
-        const r = await fetch(putUrl, { method: 'PUT', headers, body: code });
-        const j = (await r.json().catch(() => ({}))) as { code?: number; message?: string };
-        if (!r.ok || (typeof j.code === 'number' && j.code !== 200)) {
-          throw new Error(j.message || `Alist 上传失败 (HTTP ${r.status})`);
+        const uploaded: string[] = [];
+        for (const f of normalizedFiles) {
+          const rel = joinRel(f.path);
+          const headers: Record<string, string> = {
+            'content-type': 'text/plain; charset=utf-8',
+            'file-path': encodeURIComponent(`/${rel}`),
+          };
+          if (conn.secretToken) headers.authorization = conn.secretToken;
+          const r = await fetch(putUrl, { method: 'PUT', headers, body: f.code });
+          const j = (await r.json().catch(() => ({}))) as { code?: number; message?: string };
+          if (!r.ok || (typeof j.code === 'number' && j.code !== 200)) {
+            throw new Error(j.message || `Alist 上传 ${f.path} 失败 (HTTP ${r.status})`);
+          }
+          uploaded.push(`/${rel}`);
         }
-        res.json({ ok: true, connectorName: conn.name, targetPath: `/${relPath}`, message: `已存入 Alist 网盘：/${relPath}` });
+        if (zipBase64) {
+          const zipRel = joinRel(safeZipName);
+          const headers: Record<string, string> = {
+            'content-type': 'application/zip',
+            'file-path': encodeURIComponent(`/${zipRel}`),
+          };
+          if (conn.secretToken) headers.authorization = conn.secretToken;
+          const r = await fetch(putUrl, { method: 'PUT', headers, body: Buffer.from(zipBase64, 'base64') });
+          const j = (await r.json().catch(() => ({}))) as { code?: number; message?: string };
+          if (!r.ok || (typeof j.code === 'number' && j.code !== 200)) {
+            throw new Error(j.message || `Alist 上传压缩包失败 (HTTP ${r.status})`);
+          }
+          uploaded.push(`/${zipRel}`);
+        }
+        res.json({
+          ok: true,
+          connectorName: conn.name,
+          targetPath: uploaded[0] || `/${firstRelPath}`,
+          uploadedPaths: uploaded,
+          message:
+            uploaded.length > 1
+              ? `已将 ${uploaded.length} 项文件/压缩包存入 Alist 网盘：/${baseDir || ''}`
+              : `已存入 Alist 网盘：${uploaded[0]}`,
+        });
         return;
       }
 
       if (conn.presetKey === 'onedrive') {
         if (!conn.secretToken) throw new Error('OneDrive 连接器缺少 OAuth Token');
-        const putUrl = `https://graph.microsoft.com/v1.0/me/drive/root:/${relPath.split('/').map(encodeURIComponent).join('/')}:/content`;
-        const r = await fetch(putUrl, {
-          method: 'PUT',
-          headers: {
-            authorization: `Bearer ${conn.secretToken}`,
-            'content-type': 'text/plain; charset=utf-8',
-          },
-          body: code,
+        const uploaded: string[] = [];
+        for (const f of normalizedFiles) {
+          const rel = joinRel(f.path);
+          const putUrl = `https://graph.microsoft.com/v1.0/me/drive/root:/${rel.split('/').map(encodeURIComponent).join('/')}:/content`;
+          const r = await fetch(putUrl, {
+            method: 'PUT',
+            headers: {
+              authorization: `Bearer ${conn.secretToken}`,
+              'content-type': 'text/plain; charset=utf-8',
+            },
+            body: f.code,
+          });
+          if (!r.ok) throw new Error(`OneDrive 上传 ${f.path} 失败 (HTTP ${r.status})`);
+          uploaded.push(`/${rel}`);
+        }
+        if (zipBase64) {
+          const zipRel = joinRel(safeZipName);
+          const putUrl = `https://graph.microsoft.com/v1.0/me/drive/root:/${zipRel.split('/').map(encodeURIComponent).join('/')}:/content`;
+          const r = await fetch(putUrl, {
+            method: 'PUT',
+            headers: {
+              authorization: `Bearer ${conn.secretToken}`,
+              'content-type': 'application/zip',
+            },
+            body: Buffer.from(zipBase64, 'base64'),
+          });
+          if (!r.ok) throw new Error(`OneDrive 上传压缩包失败 (HTTP ${r.status})`);
+          uploaded.push(`/${zipRel}`);
+        }
+        res.json({
+          ok: true,
+          connectorName: conn.name,
+          targetPath: uploaded[0] || `/${firstRelPath}`,
+          uploadedPaths: uploaded,
+          message:
+            uploaded.length > 1
+              ? `已将 ${uploaded.length} 项文件/压缩包存入 OneDrive：/${baseDir || ''}`
+              : `已存入 OneDrive：${uploaded[0]}`,
         });
-        if (!r.ok) throw new Error(`OneDrive 上传失败 (HTTP ${r.status})`);
-        res.json({ ok: true, connectorName: conn.name, targetPath: `/${relPath}`, message: `已存入 OneDrive：/${relPath}` });
         return;
       }
 
       if (conn.presetKey === 'gdrive') {
         if (!conn.secretToken) throw new Error('Google Drive 连接器缺少 OAuth Token');
-        const boundary = `bcai_${Date.now()}`;
-        const metadata = JSON.stringify({
-          name: cleanFile,
-          ...(conn.usernameOrId ? { parents: [conn.usernameOrId] } : {}),
+        const uploaded: string[] = [];
+        for (const f of normalizedFiles) {
+          const baseName = f.path.split('/').pop() || cleanFile;
+          const boundary = `bcai_${Date.now()}_${uploaded.length}`;
+          const metadata = JSON.stringify({
+            name: f.path.replace(/\//g, '__') || baseName,
+            ...(conn.usernameOrId ? { parents: [conn.usernameOrId] } : {}),
+          });
+          const multipartBody = [
+            `--${boundary}`,
+            'Content-Type: application/json; charset=UTF-8',
+            '',
+            metadata,
+            `--${boundary}`,
+            'Content-Type: text/plain; charset=UTF-8',
+            '',
+            f.code,
+            `--${boundary}--`,
+          ].join('\r\n');
+          const r = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${conn.secretToken}`,
+              'content-type': `multipart/related; boundary=${boundary}`,
+            },
+            body: multipartBody,
+          });
+          if (!r.ok) throw new Error(`Google Drive 上传 ${f.path} 失败 (HTTP ${r.status})`);
+          uploaded.push(f.path);
+        }
+        if (zipBase64) {
+          const boundary = `bcai_zip_${Date.now()}`;
+          const metadata = JSON.stringify({
+            name: safeZipName,
+            ...(conn.usernameOrId ? { parents: [conn.usernameOrId] } : {}),
+          });
+          const headerPart = Buffer.from(
+            `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n--${boundary}\r\nContent-Type: application/zip\r\n\r\n`,
+            'utf-8'
+          );
+          const footerPart = Buffer.from(`\r\n--${boundary}--`, 'utf-8');
+          const zipBuf = Buffer.concat([headerPart, Buffer.from(zipBase64, 'base64'), footerPart]);
+          const r = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${conn.secretToken}`,
+              'content-type': `multipart/related; boundary=${boundary}`,
+            },
+            body: zipBuf,
+          });
+          if (!r.ok) throw new Error(`Google Drive 上传压缩包失败 (HTTP ${r.status})`);
+          uploaded.push(safeZipName);
+        }
+        res.json({
+          ok: true,
+          connectorName: conn.name,
+          targetPath: uploaded[0] || cleanFile,
+          uploadedPaths: uploaded,
+          message:
+            uploaded.length > 1
+              ? `已将 ${uploaded.length} 项文件/压缩包存入 Google Drive`
+              : `已存入 Google Drive：${uploaded[0]}`,
         });
-        const multipartBody = [
-          `--${boundary}`,
-          'Content-Type: application/json; charset=UTF-8',
-          '',
-          metadata,
-          `--${boundary}`,
-          'Content-Type: text/plain; charset=UTF-8',
-          '',
-          code,
-          `--${boundary}--`,
-        ].join('\r\n');
-        const r = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${conn.secretToken}`,
-            'content-type': `multipart/related; boundary=${boundary}`,
-          },
-          body: multipartBody,
-        });
-        if (!r.ok) throw new Error(`Google Drive 上传失败 (HTTP ${r.status})`);
-        res.json({ ok: true, connectorName: conn.name, targetPath: cleanFile, message: `已存入 Google Drive：${cleanFile}` });
         return;
       }
 
-      if (conn.presetKey === 'resend' && conn.usernameOrId && conn.secretToken) {
+      if (conn.presetKey === 'resend') {
+        const toAddr = (recipientEmail || conn.extraConfig || conn.usernameOrId || '').trim();
+        if (!conn.usernameOrId || !conn.secretToken || !toAddr) {
+          throw new Error('Resend 邮件连接器需配置发件人邮箱、API Key 及收件邮箱');
+        }
+        const attachments: Array<{ filename: string; content: string }> = [];
+        if (zipBase64) {
+          attachments.push({ filename: safeZipName, content: zipBase64 });
+        } else {
+          for (const f of normalizedFiles.slice(0, 10)) {
+            attachments.push({
+              filename: f.path.replace(/\//g, '__'),
+              content: Buffer.from(f.code, 'utf-8').toString('base64'),
+            });
+          }
+        }
+        const fileListText = normalizedFiles.map((f, i) => `${i + 1}. ${f.path} (${f.code.split('\n').length} 行)`).join('\n');
+        const mailSubject =
+          subject.trim() ||
+          (normalizedFiles.length > 1
+            ? `[BCAI 项目归档] ${conversationTitle || safeZipName} (${normalizedFiles.length} 个文件)`
+            : `[BCAI 代码归档] ${cleanFile}`);
+        const textBody =
+          normalizedFiles.length === 1 && !zipBase64
+            ? `会话：${conversationTitle || 'BCAI 工作台'}\n文件：${normalizedFiles[0].path}\n语言：${normalizedFiles[0].lang}\n\n${normalizedFiles[0].code}`
+            : `会话：${conversationTitle || 'BCAI 工作台'}\n共包含 ${normalizedFiles.length} 个代码文件（详见附件 ${zipBase64 ? safeZipName : '源码文件列表'}）：\n\n${fileListText}`;
         const r = await fetch('https://api.resend.com/emails', {
           method: 'POST',
           headers: {
@@ -3575,13 +3791,22 @@ User prompt: ${finalPrompt}`,
           },
           body: JSON.stringify({
             from: conn.usernameOrId,
-            to: [conn.extraConfig || conn.usernameOrId],
-            subject: `[BCAI 代码归档] ${cleanFile}`,
-            text: `会话：${conversationTitle || 'BCAI 工作台'}\n语言：${lang}\n\n${code}`,
+            to: [toAddr],
+            subject: mailSubject,
+            text: textBody,
+            ...(attachments.length > 0 ? { attachments } : {}),
           }),
         });
-        if (!r.ok) throw new Error(`Resend 发送失败 (HTTP ${r.status})`);
-        res.json({ ok: true, connectorName: conn.name, targetPath: cleanFile, message: `已通过 Resend 邮件发送代码：${cleanFile}` });
+        if (!r.ok) {
+          const errJson = (await r.json().catch(() => ({}))) as { message?: string };
+          throw new Error(errJson.message || `Resend 发送失败 (HTTP ${r.status})`);
+        }
+        res.json({
+          ok: true,
+          connectorName: conn.name,
+          targetPath: toAddr,
+          message: `已通过 Resend 发送邮件至 ${toAddr}（含 ${zipBase64 ? safeZipName : `${normalizedFiles.length} 个文件`}）`,
+        });
         return;
       }
 
@@ -3594,17 +3819,29 @@ User prompt: ${finalPrompt}`,
         method: 'POST',
         headers,
         body: JSON.stringify({
-          event: 'bcai.save_code',
+          event: normalizedFiles.length > 1 || zipBase64 ? 'bcai.save_project' : 'bcai.save_code',
           filename: cleanFile,
-          path: relPath,
+          path: firstRelPath,
+          targetDir: baseDir,
           lang,
-          code,
+          code: normalizedFiles[0]?.code || code,
+          filesCount: normalizedFiles.length,
+          files: normalizedFiles,
+          ...(zipBase64 ? { zipFilename: safeZipName, zipBase64 } : {}),
           conversationTitle,
           savedAt: new Date().toISOString(),
         }),
       });
       if (!r.ok) throw new Error(`连接器端点返回 HTTP ${r.status}`);
-      res.json({ ok: true, connectorName: conn.name, targetPath: relPath, message: `已推送代码到连接器「${conn.name}」` });
+      res.json({
+        ok: true,
+        connectorName: conn.name,
+        targetPath: firstRelPath,
+        message:
+          normalizedFiles.length > 1
+            ? `已将 ${normalizedFiles.length} 个项目文件推送到连接器「${conn.name}」`
+            : `已推送代码到连接器「${conn.name}」`,
+      });
     } catch (err: any) {
       res.status(400).json({ error: err?.message || '存入连接器失败' });
     }
@@ -3651,6 +3888,8 @@ User prompt: ${finalPrompt}`,
       'netlify.toml': 'netlify.toml',
       'Dockerfile': 'Dockerfile',
       'docker-compose.yml': 'docker-compose.yml',
+      'fly.toml': 'fly.toml',
+      'docker.yml': '.github/workflows/docker.yml',
       'README.md': 'README.md',
       'DEPLOYMENT.md': 'docs/DEPLOYMENT.md',
     };

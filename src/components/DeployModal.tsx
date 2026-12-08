@@ -36,6 +36,8 @@ type GuideTabKey =
 const REPO_DOWNLOAD_FILES: Array<{ key: string; name: string; desc: string }> = [
   { key: 'edgeone.json', name: 'edgeone.json', desc: '腾讯云 EdgeOne Pages 部署配置' },
   { key: 'esa.jsonc', name: 'esa.jsonc', desc: '阿里云 ESA Pages 部署配置' },
+  { key: 'fly.toml', name: 'fly.toml', desc: 'Fly.io 容器与 3000 端口配置' },
+  { key: 'docker.yml', name: '.github/workflows/docker.yml', desc: 'GitHub Docker 镜像工作流' },
   { key: 'wrangler.toml', name: 'wrangler.toml', desc: 'Cloudflare Pages / Workers 绑定配置' },
   { key: '_routes.json', name: '_routes.json', desc: 'Cloudflare Pages 边缘路由规则' },
   { key: 'netlify.toml', name: 'netlify.toml', desc: 'Netlify 部署与路由配置' },
@@ -122,36 +124,38 @@ S3_ADDRESSING_STYLE="virtual"                        # 阿里云OSS/腾讯云COS
       ],
     },
     'usage-connectors': {
-      title: '连接器中心 & 对话中直接存入代码使用说明',
-      summary: '连接器中心统一管理主流网盘（Alist/阿里云盘聚合、WebDAV、OneDrive、Google Drive）、邮箱服务（Resend/SMTP）、部署平台与自定义 Webhook，接入后可在对话内直接存代码。',
-      commands: `# 对话存入代码的 2 种方式（连接器接入后即可使用）:
-1. 按钮一键存入:
-   在 AI 回复的任意代码块右上角点击「存入连接器」，选择目标网盘/邮箱/Webhook，确认文件名与目标目录即可写入。
+      title: '连接器中心 & 一键推送 / 对话保存网盘与发邮件',
+      summary: '支持全项目代码一键存至连接器或下载打包，去掉了单个代码文件的零碎保存按键；并可在上传按钮左侧点击「一键推送」，或直接发送对话指令保存到仓库/网盘、发送邮件、生成部署包。',
+      commands: `# 1. 整项目级操作栏（每条含代码的 AI 回复底部 + 输入区「一键推送」按钮）:
+- 下载全部代码 (.zip) / 生成部署包 (.zip): 整库打包 + 自动附带 Fly.io / Docker / ESA / EdgeOne / CF 配置
+- 全项目存连接器: 一键将全部项目文件（可选压缩为 .zip）写入 WebDAV / Alist / 网盘，或直接通过 Resend 附件发邮件
+- 全项目推仓库: 批量原子提交至已绑定的 GitHub / GitLab / Gitee 分支
 
-2. 对话框指令直接触发:
-   /save                        -> 自动提取当前会话最新代码块并存入主连接器
-   /save src/app.tsx            -> 指定保存文件名
-   /存入连接器 server.ts        -> 中文指令触发保存
-   "把刚才的代码保存到网盘"     -> 自然语言指令触发保存并输出保存路径确认`,
+# 2. 对话框直接触发指令（无需手动翻菜单）:
+- /deploy 或 "生成部署压缩包"    -> 生成完整部署压缩包（含 Dockerfile / fly.toml / esa.jsonc 等）并弹出下载
+- /push [分支] 或 "把项目保存到仓库" -> 将当前对话最新完整项目推送至绑定仓库
+- /save [目录] 或 "把项目保存到网盘" -> 写入主网盘/WebDAV 连接器并回复目录路径
+- /email a@b.com 或 "把项目发送到邮箱" -> 通过 Resend 连接器将项目作为代码附件或 .zip 发出`,
       notes: [
-        'WebDAV / Alist 支持填写默认保存目录（在添加连接器时的“附加配置”栏填写，如 bcai-code）。',
-        'Resend 邮箱连接器可将代码直接作为归档邮件发送至指定收件人；Webhook 连接器会 POST JSON 到指定端点。',
+        '单个代码块仅保留「收起/展开」「HTML预览」「复制」，页面更清爽；全部保存/下载统一收敛至项目级操作。',
+        '输入框底部与顶部对话信息栏均提供「复制对话」按键，支持一键复制完整对话记录。',
       ],
     },
     'usage-settings': {
-      title: '外接 API 与系统设置（含全站管理员登录拦截开关）',
-      summary: '涵盖外接模型端点接入、全站管理员登录门禁开关、6 款护眼与工程主题配色及手机/电脑布局切换。',
-      commands: `# 1. 全站访问限制开关（管理员登录门禁）:
-- 位置: 外接 API 与系统设置 ->「管理员安全门禁开关」
-- 关闭（默认）: 普通访客无需登录即可使用 AI 编程、绘图与文件对话；管理区需登录解锁。
-- 开启后: 全站显示全屏管理员登录拦截界面挡住主界面，未登录用户无法使用任何功能（含后端 /api/chat 与 /api/image 拦截）。
+      title: '外接 API 与系统设置（免后台变量开关普通用户使用权限）',
+      summary: '无需配置后台环境变量即可通过管理员密码直接控制普通用户免登录权限，并支持顶部「对话信息」收拢按键腾出手机对话框空间。',
+      commands: `# 1. 普通用户免登录使用权限开关（无需后台变量，管理员密码直控）:
+- 位置: 外接 API 与系统设置（或管理员面板）->「普通用户免登录使用权限开关」
+- 首次无需设置后台 ACCESS_PASSWORD：输入密码即可初始化管理员密码，并随时切换开关状态
+- 开启（默认）: 普通用户免登录即可使用 AI 编程与 AI 绘图；管理区仍需管理员登录
+- 关闭后: 仅管理员有使用权限，未登录访客会被全屏登录界面阻挡（前端与 /api/chat、/api/image 同步拦截）
 
-# 2. 外接 API 流式模式:
-- 客户端直连 CORS SSE: 适用于 Groq / OpenRouter / DeepSeek / 自定义 OpenAI 兼容网关，零中转延迟。
-- 服务端安全代理 SSE: 适用于环境变量注入的 Gemini / Workers AI / 内置模型，前端不暴露密钥。`,
+# 2. 顶部「对话信息」收拢开关（替代旧版右上角暂停按键）:
+- 点击页眉右上角「对话信息」按键，可自由展开或收拢对话框上方的状态灯、仓库绑定与会话快捷操作栏
+- 手机端默认收拢，最大化对话写作与阅读视野`,
       notes: [
-        '会话「暂停 / 恢复」按键已精简至主界面右上角，彻底腾出对话框上方空间以优化手机观看体验。',
-        '管理员可使用后台环境变量 ACCESS_PASSWORD 或面板内自设密码登录；支持随时修改与清除动态密码。',
+        'Docker / Fly.io 等普通 HTTP 环境下 Cookie 会自动切换为 Lax（不再强加 Secure），避免本地/IP 登录状态丢失。',
+        '外接 API 支持客户端 CORS SSE 直连与服务端环境变量安全代理双通道，状态灯实时反映真实连通性。',
       ],
     },
     'usage-free-models': {
@@ -178,38 +182,42 @@ S3_ADDRESSING_STYLE="virtual"                        # 阿里云OSS/腾讯云COS
       ],
     },
     'cn-pages-pull': {
-      title: '腾讯云 EdgeOne Pages & 阿里云 ESA Pages 拉取部署指南',
-      summary: `仓库根目录已内置 edgeone.json 与 esa.jsonc 配置文件，将代码推送至 ${cleanRepoUrl} 后可在腾讯云或阿里云 Pages 控制台直接拉取构建部署。`,
-      commands: `# 一、腾讯云 EdgeOne Pages 拉取部署（自动读取 edgeone.json）:
-1. 登录 腾讯云 EdgeOne 控制台 -> Pages -> 新建项目 -> 导入 Git 仓库 (${repoSlug})
-2. 构建配置（默认自动识别 edgeone.json）:
-   - 构建命令: npm run build:pages
-   - 输出目录: dist-pages
-3. 环境变量添加: APP_URL, ACCESS_PASSWORD, GEMINI_API_KEY（及 Turso/Supabase/OSS/COS 变量）
+      title: '阿里云 ESA Pages & 腾讯云 EdgeOne Pages 拉取部署（已修复拉取失败问题）',
+      summary: `仓库根目录已修复 esa.jsonc 与 edgeone.json，解决此前阿里云 ESA 拉取部署报错与静态资源回退问题。推送至 ${cleanRepoUrl} 即可直接导入自动构建。`,
+      commands: `# 一、阿里云 ESA Pages 拉取部署（已修复 esa.jsonc 规范与 env.Assets 绑定）:
+1. 登录 阿里云控制台 -> 边缘安全加速 ESA -> Pages -> 创建项目 -> 导入 Git 仓库 (${repoSlug})
+2. 构建参数（默认自动识别 esa.jsonc）:
+   - 安装命令 (Install): npm install --no-audit --no-fund
+   - 构建命令 (Build):   npm run build:pages
+   - 静态资源目录:       dist-pages
+   - 函数入口 (Entry):   ./functions/_worker-entry.ts（esa.jsonc 已自动指定）
+3. 此前拉取失败原因与已修复项:
+   - 已移除 esa.jsonc 不识别的无效 routes 字段，改为官方标准 entry + assets.directory + notFoundStrategy: singlePageApplication
+   - 已在 _worker-entry.ts 兼容 ESA 运行时大小写绑定的 env.Assets 与 Cloudflare env.ASSETS
 
-# 二、阿里云 ESA Pages 拉取部署（自动读取 esa.jsonc）:
-1. 登录 阿里云 ESA 控制台 -> Pages -> 创建项目 -> 绑定 GitHub/GitLab/Gitee 仓库
-2. 构建配置（自动匹配 esa.jsonc）:
+# 二、腾讯云 EdgeOne Pages 拉取部署（已修复 npm ci 无 lock 文件失败）:
+1. 登录 腾讯云控制台 -> EdgeOne Pages -> 导入 Git 仓库 (${repoSlug})
+2. 构建参数（自动读取 edgeone.json）:
+   - 安装命令: npm install --no-audit --no-fund
    - 构建命令: npm run build:pages
-   - 静态目录: dist-pages  |  边缘函数路由: /api/* -> /_worker.js
-3. 环境变量按需配置后点击部署，每次 git push 自动触发增量构建。`,
+   - 输出目录: dist-pages`,
       notes: [
-        '执行 npm run build:pages 会自动构建前端 dist/ 并用 esbuild 将边缘服务端打包为 dist-pages/_worker.js，同时复制多云配置文件。',
-        '国内云厂商部署建议搭配阿里云 OSS / 腾讯云 COS（Virtual-Hosted 模式）以及 Turso / Neon / Supabase HTTP 数据库。',
+        '因为仓库使用 bun.lock 而非 package-lock.json，所有构建配置已将 npm ci 替换为 npm install，彻底避免拉取安装阶段报 EUSAGE 退出。',
+        '若在 ESA Pages 控制台手动覆盖填写参数，请保持静态输出目录为 dist-pages，或直接使用 esa.jsonc 自动解析。',
       ],
     },
     'pages-upload': {
       title: '上传 Pages 部署（直接下载仓库内可用部署文件）',
       summary: '无需自行手动编写配置，可直接下载下方仓库内置的各云厂商部署文件，或在本地执行 npm run build:pages 生成 dist-pages/ 目录后上传至 Cloudflare / 腾讯云 EdgeOne / 阿里云 ESA Pages。',
       commands: `# 本地生成多平台上传部署包目录 (dist-pages/):
-npm ci
+npm install
 npm run build:pages
 
 # 产物内容（已自动打包全部所需文件）:
 #   dist-pages/index.html + assets/   -> 前端静态资源
 #   dist-pages/_worker.js             -> 全栈边缘后端（含多DB/多S3/OAuth/AI代理）
 #   dist-pages/edgeone.json           -> 腾讯云 EdgeOne Pages 配置
-#   dist-pages/esa.jsonc              -> 阿里云 ESA Pages 配置
+#   dist-pages/esa.jsonc              -> 阿里云 ESA Pages 成品上传配置
 #   dist-pages/wrangler.toml          -> Cloudflare Pages 绑定配置
 #   dist-pages/_routes.json           -> Cloudflare 路由规则
 #   dist-pages/schema.sql             -> 数据库建表 SQL
@@ -218,30 +226,41 @@ npm run build:pages
 npx wrangler pages deploy dist-pages --project-name=bcai`,
       notes: [
         '腾讯云 EdgeOne Pages / 阿里云 ESA Pages「直接上传」入口支持上传 dist-pages/ 目录或其打包后的压缩包。',
-        '下方「仓库内直接可用部署文件下载」卡片可一键单独下载任意配置文件或完整 Pages 上传包 (.zip)。',
+        '下方包含 fly.toml 与 .github/workflows/docker.yml，也可在对话输入 /deploy 直接生成含当前项目的部署包 (.zip)。',
       ],
     },
     'cf-vercel-docker': {
-      title: 'Cloudflare Pages / Vercel / Netlify / Docker / Linux VPS 部署',
-      summary: `仓库同时原生兼容 Cloudflare Pages、Vercel、Netlify、Docker Compose 与 Linux Node.js 22+ VPS。`,
-      commands: `# 1. Cloudflare Pages (Git 拉取):
-Framework: Vite | Build: npm run build | Output: dist
-Bindings: AI (Workers AI), DB (D1), BUCKET (R2)
+      title: 'Fly.io / Docker / GitHub Actions 工作流 & CF / Vercel 部署（附端口与内存说明）',
+      summary: '已彻底修复 Fly.io / Docker 部署失败及部署成功后网页打不开的问题。精确监听端口为 3000，最小稳定运行内存为 512MB（不建议 256MB），构建镜像或高并发建议 1GB。',
+      commands: `# ★ 核心参数说明（Fly.io / Render / Railway / Docker 通用）:
+- 正确监听端口号: 3000（容器固定监听 0.0.0.0:3000，环境变量 PORT=3000）
+- 此前打不开网页的原因:
+  1) 原 Dockerfile 使用 npm ci 但仓库无 package-lock.json 导致构建失败（已改为 npm install）
+  2) Fly.io 默认探测 internal_port = 8080 而本应用监听 3000，导致 502/无法打开（已内置 fly.toml 锁定 3000）
+  3) 原 Fly 默认 256MB 内存运行 Node + 大文件打包易 OOM 崩溃；无需强制 1GB 才能打开，512MB 即可正常打开使用（fly.toml 已设 512mb），若需容器内编译或高并发推荐 1GB
+- Docker 环境变量（全部可选；无任何环境变量也可启动进入页面）:
+  PORT=3000  NODE_ENV=production
+  （按需可选: ACCESS_PASSWORD / GEMINI_API_KEY / CF_ACCOUNT_ID / APP_URL）
 
-# 2. Vercel / Netlify (自动读取 vercel.json / netlify.toml):
-vercel --prod   # 或在控制台导入 ${cleanRepoUrl}
+# 1. Fly.io 一键部署（自动读取 fly.toml）:
+fly launch --no-deploy   # 已有 fly.toml 时直接执行下一行
+fly scale memory 512     # 512MB 起步可正常打开网页；重度使用可设为 1024 (1GB)
+fly deploy
 
-# 3. Docker Compose (推荐 VPS 一键部署):
+# 2. 标准 Docker 命令部署（本地/云主机）:
 git clone ${cleanRepoUrl}.git && cd ${repoSlug.split('/').pop() || 'bcai'}
-cp .env.example .env
-docker compose up -d --build
+docker build -t bcai:latest .
+docker run -d --name bcai -p 3000:3000 -e PORT=3000 -v $(pwd)/.data:/app/.data bcai:latest
+# 访问地址: http://<服务器IP>:3000 （健康检查 /api/health）
 
-# 4. Linux VPS 原生运行 (Node.js 22+):
-npm ci && npm run build
-npx pm2 start "NODE_ENV=production node server.ts" --name bcai`,
+# 3. Docker Compose 部署:
+cp .env.example .env && docker compose up -d --build
+
+# 4. GitHub Actions Docker 自动构建工作流:
+# 已内置 .github/workflows/docker.yml（推送代码到 main/master 自动构建并推送 ghcr.io 镜像）`,
       notes: [
-        '使用 Nginx 反向代理 Node.js 服务时请配置 proxy_buffering off; 与 proxy_cache off; 以保障流式 SSE 实时到达。',
-        'Docker 与 VPS 模式支持未绑定远程库时自动持久化至 .data/ 目录。',
+        '内存要求结论：256MB 会大概率 OOM 崩溃打不开网页；512MB 可正常部署、打开网页与日常对话/绘图；若要在 1 台机器上兼顾本地 docker build 或多人高并发 ZIP 打包，建议配置 1GB（1024MB）内存。',
+        'Nginx 反代请配置 proxy_pass http://127.0.0.1:3000; 与 proxy_buffering off; 以确保流式 SSE 实时输出。',
       ],
     },
   };

@@ -6,21 +6,19 @@ import {
   Download,
   FolderGit2,
   Image as ImageIcon,
+  Info,
   Laptop,
   Lock,
   Menu,
   MessageSquare,
   Moon,
   Palette,
-  Pause,
-  Play,
   Plug,
   Plus,
   Rocket,
   Settings,
   ShieldCheck,
   Smartphone,
-  Square,
   Sun,
   Trash2,
   X,
@@ -72,10 +70,10 @@ import {
   buildCleanContinuationTail,
   hasUnclosedCodeFence,
   hasUnclosedThinkBlock,
-  LANG_EXT_MAP,
   suggestCodeFilename,
   trimContinuationPrefix,
 } from './utils/codeBlocks';
+import { createProjectZipBase64, ProjectFileEntry } from './utils/deployBundle';
 import { formatTimeShort, loadLocalJson, saveLocalJson, uid } from './utils/format';
 import { classifyLimitError, ModelLimitAlert, pickFallbackChatModel } from './utils/limitAlerts';
 
@@ -281,6 +279,9 @@ export default function App() {
   const [mode, setMode] = useState<WorkspaceMode>('code');
   const [repoSubView, setRepoSubView] = useState<'browser' | 'chat'>('browser');
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [chatTopInfoExpanded, setChatTopInfoExpanded] = useState<boolean>(() =>
+    typeof window === 'undefined' || window.innerWidth >= 768
+  );
 
   const [conversations, setConversations] = useState<Conversation[]>(() => {
     const saved = loadLocalJson<Conversation[]>(LS_CONVS, []);
@@ -1692,31 +1693,6 @@ export default function App() {
     return hydrated.filter((c): c is GeneratedImageCard => Boolean(c));
   };
 
-  const handleSaveCodeToDb = async (code: string, lang: string, filename?: string) => {
-    if (!isAdmin) return;
-    const ext = LANG_EXT_MAP[(lang || '').toLowerCase()] || lang || 'txt';
-    const baseName = filename ? filename.split('/').pop() || filename : `snippet-${Date.now()}.${ext}`;
-    const res = await fetch('/api/db/items', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        id: uid(),
-        type: 'file',
-        name: baseName,
-        mimeType: 'text/plain',
-        modelId: activeConv?.modelId,
-        contentData: code,
-        repoPath: filename || activeConv?.attachedFilePath || '',
-      }),
-    });
-    if (res.ok) {
-      showToast(`代码文件 ${baseName} 已保存到数据库`);
-      refreshStorageStatuses();
-    } else {
-      showToast('保存代码文件失败');
-    }
-  };
-
   const handleToggleNonAdminCode = async (enabled: boolean) => {
     const res = await fetch('/api/auth/non-admin-code', {
       method: 'POST',
@@ -1806,22 +1782,41 @@ export default function App() {
     }
   };
 
-  const handleSaveCodeToConnector = async (
+  const handleSaveProjectToConnector = async (
     connectorId: string,
-    filename: string,
     targetDir: string,
-    code: string,
-    lang: string
+    files: ProjectFileEntry[],
+    options?: {
+      includeZip?: boolean;
+      zipFilename?: string;
+      recipientEmail?: string;
+      subject?: string;
+    }
   ): Promise<{ message: string }> => {
+    if (!files || files.length === 0) {
+      throw new Error('没有可写入的项目代码文件');
+    }
+    let zipBase64: string | undefined;
+    const zipFilename = options?.zipFilename || `bcai-project-${Date.now()}.zip`;
+    if (options?.includeZip) {
+      const zipResult = await createProjectZipBase64(files);
+      zipBase64 = zipResult.base64;
+    }
+    const primaryFile = files[0];
     const res = await fetch('/api/connectors/save-code', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         connectorId,
-        filename,
+        filename: primaryFile.path,
         targetDir,
-        code,
-        lang,
+        code: primaryFile.code,
+        lang: primaryFile.lang,
+        files,
+        zipBase64,
+        zipFilename,
+        recipientEmail: options?.recipientEmail,
+        subject: options?.subject,
         conversationTitle: activeConv?.title || '',
         connector: connectors.find((c) => c.id === connectorId),
       }),
@@ -1830,9 +1825,29 @@ export default function App() {
     if (!res.ok) {
       throw new Error(data.error || '写入连接器失败');
     }
-    const msg = data.message || '代码已存入连接器';
+    const msg = data.message || `已将项目（${files.length} 个文件）存入连接器`;
     showToast(msg);
     return { message: msg };
+  };
+
+  const handleCopyConversation = () => {
+    if (!activeConv) return;
+    if (activeConv.messages.length === 0) {
+      showToast('当前对话暂无可复制内容');
+      return;
+    }
+    const transcript = [
+      `# ${activeConv.title}`,
+      `模式：${activeConv.mode} | 模型：${activeConv.modelId}`,
+      '',
+      ...activeConv.messages.map(
+        (m) => `### ${m.role === 'user' ? '用户' : `AI (${m.modelId || activeConv.modelId})`}\n${m.content}`
+      ),
+    ].join('\n\n');
+    navigator.clipboard
+      ?.writeText(transcript)
+      .then(() => showToast('已一键复制当前完整对话'))
+      .catch(() => showToast('浏览器限制剪贴板写入，请手动复制或使用导出'));
   };
 
   const handleAppendLocalExchange = (userText: string, assistantText: string) => {
@@ -2138,25 +2153,6 @@ export default function App() {
     await executeBatchPushToRepo(payload);
   };
 
-  const handleChatSendCodeToRepo = (code: string, lang: string, filename?: string) => {
-    const targetRepo = activeConv?.repoFullName || (gitState.user ? gitState.repo : '');
-    const targetBranch = activeConv?.repoBranch || gitState.branch || 'main';
-    if (isAdmin && (gitState.user || gitState.token) && targetRepo) {
-      const cleanPath = filename || `src/generated-${Date.now()}.${LANG_EXT_MAP[(lang || '').toLowerCase()] || lang || 'txt'}`;
-      void requestRepoSave({
-        title: '保存对话代码到仓库前确认',
-        repoFullName: targetRepo,
-        branch: targetBranch,
-        commitMessage: `feat: save ${cleanPath} via BCAI`,
-        files: [{ path: cleanPath, code, lang }],
-      });
-      return;
-    }
-    setPendingRepoCode({ code, lang, filename });
-    setMode('repo');
-    setRepoSubView('browser');
-  };
-
   const handleChatBatchPushBlocks = (blocks: Array<{ lang: string; filename?: string; code: string }>) => {
     const targetRepo = activeConv?.repoFullName || (gitState.user ? gitState.repo : '');
     const targetBranch = activeConv?.repoBranch || gitState.branch || 'main';
@@ -2307,8 +2303,8 @@ export default function App() {
                 <Lock className="w-5 h-5 wb-accent-text" />
               </div>
               <div>
-                <h1 className="font-display text-lg font-bold wb-ink">BCAI 工作台 · 管理员访问门禁</h1>
-                <p className="text-xs wb-muted mt-0.5">管理员已开启全站登录限制</p>
+                <h1 className="font-display text-lg font-bold wb-ink">BCAI 工作台 · 管理员专属模式</h1>
+                <p className="text-xs wb-muted mt-0.5">管理员已关闭普通用户免登录使用权限</p>
               </div>
             </div>
             <button
@@ -2322,8 +2318,7 @@ export default function App() {
           </div>
 
           <div className="rounded-xl border wb-border wb-bg p-3.5 text-xs wb-muted leading-relaxed">
-            当前站点已开启<strong className="wb-ink">「仅管理员可使用全部功能」</strong>保护策略。请使用后台环境变量{' '}
-            <code className="font-mono">ACCESS_PASSWORD</code> 或已设置的管理员密码登录解锁。
+            当前站点已切换为<strong className="wb-ink">「仅管理员可使用」</strong>。无需配置后台环境变量，直接使用管理员密码即可登录解锁（若后台设置了 <code className="font-mono">ACCESS_PASSWORD</code> 亦可通用），登录后可在设置中随时恢复免登录权限。
           </div>
 
           <form onSubmit={handleGateLogin} className="space-y-3">
@@ -2336,7 +2331,7 @@ export default function App() {
                 onChange={(e) => setGatePw(e.target.value)}
                 placeholder={
                   publicConfig.hasAdminPassword
-                    ? '输入 ACCESS_PASSWORD 或管理员自设密码'
+                    ? '输入管理员密码或 ACCESS_PASSWORD'
                     : '首次登录可直接输入并设定管理员密码'
                 }
                 className="h-11 px-3 rounded-lg border wb-border wb-bg wb-ink text-sm"
@@ -2785,30 +2780,26 @@ export default function App() {
                 />
               )}
 
-              {/* Pause / Resume Session Button (Top-Right Corner Only) */}
+              {/* Toggle Collapsible Conversation Info Panel (Mobile-Friendly Viewport Control) */}
               {activeConv && (mode === 'code' || mode === 'chat' || (mode === 'repo' && repoSubView === 'chat')) && (
                 <button
                   type="button"
-                  onClick={handleTogglePauseSession}
+                  onClick={() => setChatTopInfoExpanded((v) => !v)}
                   className={`h-9 sm:h-10 px-2 sm:px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 ${
-                    isStreaming
-                      ? 'border-red-500/40 bg-red-600 text-white hover:bg-red-700'
-                      : activeConv.status === 'paused'
-                      ? 'border-emerald-500/50 wb-tint text-emerald-700 dark:text-emerald-300'
+                    chatTopInfoExpanded
+                      ? 'border-blue-500/50 wb-tint wb-accent-text'
                       : 'wb-border wb-ink hover:opacity-80'
                   }`}
-                  title={isStreaming ? '停止输出并暂停会话' : activeConv.status === 'paused' ? '恢复当前会话' : '暂停当前会话'}
+                  title={chatTopInfoExpanded ? '收拢对话框上方信息区，让出更多对话视野' : '展开当前对话状态与仓库绑定信息'}
+                  aria-label="切换查看当前对话信息"
                 >
-                  {isStreaming ? (
-                    <Square className="w-3.5 h-3.5" />
-                  ) : activeConv.status === 'paused' ? (
-                    <Play className="w-3.5 h-3.5" />
-                  ) : (
-                    <Pause className="w-3.5 h-3.5" />
-                  )}
-                  <span className="hidden sm:inline">
-                    {isStreaming ? '停止' : activeConv.status === 'paused' ? '恢复会话' : '暂停会话'}
+                  <span className="relative inline-flex items-center">
+                    <Info className="w-3.5 h-3.5" />
+                    {isStreaming && (
+                      <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+                    )}
                   </span>
+                  <span className="hidden sm:inline">对话信息</span>
                 </button>
               )}
 
@@ -2931,6 +2922,8 @@ export default function App() {
                 autoContinueRound={autoContinueRound}
                 completenessDetail={completenessDetail}
                 onToggleAutoContinue={() => setAutoContinue((v) => !v)}
+                topInfoExpanded={chatTopInfoExpanded}
+                onCopyConversation={handleCopyConversation}
                 isAdmin={isAdmin}
                 allowNonAdminCode={allowNonAdminCode}
                 codingFeatures={codingFeatures}
@@ -2950,10 +2943,8 @@ export default function App() {
                     )
                   )
                 }
-                onSaveCodeToDb={handleSaveCodeToDb}
-                onSendCodeToRepo={handleChatSendCodeToRepo}
                 onBatchPushBlocksToRepo={handleChatBatchPushBlocks}
-                onSaveCodeToConnector={handleSaveCodeToConnector}
+                onSaveProjectToConnector={handleSaveProjectToConnector}
                 onAppendLocalExchange={handleAppendLocalExchange}
                 onConnectConvRepo={handleConnectConvRepo}
                 onDisconnectConvRepo={handleDisconnectConvRepo}
@@ -2984,6 +2975,8 @@ export default function App() {
                 autoContinueRound={autoContinueRound}
                 completenessDetail={completenessDetail}
                 onToggleAutoContinue={() => setAutoContinue((v) => !v)}
+                topInfoExpanded={chatTopInfoExpanded}
+                onCopyConversation={handleCopyConversation}
                 isAdmin={isAdmin}
                 allowNonAdminCode={allowNonAdminCode}
                 codingFeatures={codingFeatures}
@@ -3003,10 +2996,8 @@ export default function App() {
                     )
                   )
                 }
-                onSaveCodeToDb={handleSaveCodeToDb}
-                onSendCodeToRepo={handleChatSendCodeToRepo}
                 onBatchPushBlocksToRepo={handleChatBatchPushBlocks}
-                onSaveCodeToConnector={handleSaveCodeToConnector}
+                onSaveProjectToConnector={handleSaveProjectToConnector}
                 onAppendLocalExchange={handleAppendLocalExchange}
                 onConnectConvRepo={handleConnectConvRepo}
                 onDisconnectConvRepo={handleDisconnectConvRepo}

@@ -2,10 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import {
   ArrowDown,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   ClipboardCheck,
+  Copy,
   Download,
   FileArchive,
   FileCode2,
@@ -15,11 +17,13 @@ import {
   Image as ImageIcon,
   Link2,
   Lock,
+  Mail,
   Paperclip,
   Pause,
   Play,
   Plug,
   RefreshCw,
+  Rocket,
   Send,
   Sparkles,
   Square,
@@ -27,6 +31,7 @@ import {
   Trash2,
   Unlink,
   Upload,
+  UploadCloud,
   X,
 } from 'lucide-react';
 import { MODE_SUGGESTIONS } from '../data/models';
@@ -44,9 +49,14 @@ import {
   analyzeProjectCompleteness,
   extractCodeBlocks,
   hasUnclosedCodeFence,
-  LANG_EXT_MAP,
   suggestCodeFilename,
 } from '../utils/codeBlocks';
+import {
+  buildDeployConfigTemplates,
+  createProjectZipBase64,
+  ProjectFileEntry,
+  triggerBlobDownload,
+} from '../utils/deployBundle';
 import { formatBytes, formatDateTime, formatTimeShort, loadLocalJson, saveLocalJson, uid } from '../utils/format';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ProjectStatusLights, ProjectWritePhase } from './StatusIndicator';
@@ -64,6 +74,8 @@ interface ChatWorkspaceProps {
   autoContinueRound?: number;
   completenessDetail?: string;
   onToggleAutoContinue: () => void;
+  topInfoExpanded: boolean;
+  onCopyConversation: () => void;
   isAdmin: boolean;
   allowNonAdminCode: boolean;
   codingFeatures: CodingFeaturesConfig;
@@ -75,15 +87,12 @@ interface ChatWorkspaceProps {
   onTogglePauseSession: () => void;
   onResumePartial: () => void;
   onClearAttachedFile: () => void;
-  onSaveCodeToDb: (code: string, lang: string, filename?: string) => void;
-  onSendCodeToRepo: (code: string, lang: string, filename?: string) => void;
   onBatchPushBlocksToRepo?: (blocks: Array<{ lang: string; filename?: string; code: string }>) => void;
-  onSaveCodeToConnector?: (
+  onSaveProjectToConnector?: (
     connectorId: string,
-    filename: string,
     targetDir: string,
-    code: string,
-    lang: string
+    files: ProjectFileEntry[],
+    options?: { includeZip?: boolean; zipFilename?: string; recipientEmail?: string; subject?: string }
   ) => Promise<{ message: string }>;
   onAppendLocalExchange?: (userText: string, assistantText: string) => void;
   onConnectConvRepo?: (repoFullName: string, branch?: string) => Promise<void> | void;
@@ -115,6 +124,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   autoContinueRound,
   completenessDetail,
   onToggleAutoContinue,
+  topInfoExpanded,
+  onCopyConversation,
   isAdmin,
   allowNonAdminCode,
   codingFeatures,
@@ -126,10 +137,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   onTogglePauseSession,
   onResumePartial,
   onClearAttachedFile,
-  onSaveCodeToDb,
-  onSendCodeToRepo,
   onBatchPushBlocksToRepo,
-  onSaveCodeToConnector,
+  onSaveProjectToConnector,
   onAppendLocalExchange,
   onConnectConvRepo,
   onDisconnectConvRepo,
@@ -163,11 +172,20 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentListRef = useRef<HTMLDivElement>(null);
 
-  // Connector save modal state
-  const [connectorModalCode, setConnectorModalCode] = useState<{ code: string; lang: string; filename?: string } | null>(null);
+  // Quick 1-click push menu (left of upload) & copy conversation status
+  const [pushMenuOpen, setPushMenuOpen] = useState(false);
+  const [copiedMsgId, setCopiedMsgId] = useState<string>('');
+
+  // Project-level Connector save modal state
+  const [connectorModalProject, setConnectorModalProject] = useState<{
+    title: string;
+    files: ProjectFileEntry[];
+    preferredPreset?: string;
+  } | null>(null);
   const [selectedConnectorId, setSelectedConnectorId] = useState('');
-  const [saveFilename, setSaveFilename] = useState('');
   const [saveTargetDir, setSaveTargetDir] = useState('bcai-code');
+  const [includeZipWithSave, setIncludeZipWithSave] = useState(true);
+  const [recipientEmailInput, setRecipientEmailInput] = useState('');
   const [savingToConnector, setSavingToConnector] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -237,29 +255,84 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   };
 
-  const openConnectorPicker = (code: string, lang: string, filename?: string) => {
-    const ext = LANG_EXT_MAP[lang.toLowerCase()] || lang || 'txt';
-    const preferred = connectors.find((c) => c.status === 'connected') || connectors[0];
+  const normalizeBlocksToFiles = (
+    blocks: Array<{ lang: string; filename?: string; code: string }>
+  ): ProjectFileEntry[] => {
+    const used = new Set<string>();
+    return blocks.map((b, idx) => {
+      let target = suggestCodeFilename(b.lang, idx, b.filename);
+      if (used.has(target)) {
+        target = `module-${idx + 1}-${target.split('/').pop()}`;
+      }
+      used.add(target);
+      return { path: target, code: b.code, lang: b.lang || 'text' };
+    });
+  };
+
+  const getLatestProjectSnapshot = (): {
+    files: ProjectFileEntry[];
+    blocks: Array<{ lang: string; filename?: string; code: string }>;
+    readmeContent: string;
+  } => {
+    const assistantMsgs = [...conversation.messages].reverse().filter((m) => m.role === 'assistant');
+    for (const m of assistantMsgs) {
+      const blks = extractCodeBlocks(m.content || '');
+      if (blks.length > 0) {
+        return {
+          files: normalizeBlocksToFiles(blks),
+          blocks: blks,
+          readmeContent: m.content || '',
+        };
+      }
+    }
+    return { files: [], blocks: [], readmeContent: '' };
+  };
+
+  const openProjectConnectorPicker = (
+    blocks: Array<{ lang: string; filename?: string; code: string }>,
+    preferredPreset?: string
+  ) => {
+    const files = normalizeBlocksToFiles(blocks);
+    if (files.length === 0) {
+      onShowToast('当前对话暂无已生成的项目代码');
+      return;
+    }
+    const preferred =
+      (preferredPreset
+        ? connectors.find((c) => c.presetKey === preferredPreset && c.status === 'connected') ||
+          connectors.find((c) => c.presetKey === preferredPreset)
+        : undefined) ||
+      connectors.find((c) => c.status === 'connected') ||
+      connectors[0];
     setSelectedConnectorId(preferred?.id || '');
-    setSaveFilename(filename ? filename.split('/').pop() || `bcai-${Date.now().toString().slice(-5)}.${ext}` : `bcai-${Date.now().toString().slice(-5)}.${ext}`);
-    setSaveTargetDir(preferred?.extraConfig || 'bcai-code');
-    setConnectorModalCode({ code, lang, filename });
+    setSaveTargetDir(preferred?.presetKey === 'resend' ? 'bcai-code' : preferred?.extraConfig || 'bcai-code');
+    setRecipientEmailInput(preferred?.presetKey === 'resend' ? preferred.extraConfig || preferred.usernameOrId || '' : '');
+    setIncludeZipWithSave(true);
+    setConnectorModalProject({
+      title: preferredPreset === 'resend' ? `通过邮件发送完整项目 (${files.length} 个文件)` : `将全部项目代码存入连接器 (${files.length} 个文件)`,
+      files,
+      preferredPreset,
+    });
   };
 
   const handleConfirmConnectorSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!connectorModalCode || !selectedConnectorId || !onSaveCodeToConnector) return;
+    if (!connectorModalProject || !selectedConnectorId || !onSaveProjectToConnector) return;
+    const chosen = connectors.find((c) => c.id === selectedConnectorId);
     setSavingToConnector(true);
     try {
-      const res = await onSaveCodeToConnector(
+      const res = await onSaveProjectToConnector(
         selectedConnectorId,
-        saveFilename.trim() || `snippet-${Date.now()}.txt`,
-        saveTargetDir.trim(),
-        connectorModalCode.code,
-        connectorModalCode.lang
+        saveTargetDir.trim() || 'bcai-code',
+        connectorModalProject.files,
+        {
+          includeZip: includeZipWithSave || chosen?.presetKey === 'resend',
+          zipFilename: `bcai-project-${conversation.id.slice(0, 6)}.zip`,
+          recipientEmail: chosen?.presetKey === 'resend' ? recipientEmailInput.trim() : undefined,
+        }
       );
       onShowToast(res.message);
-      setConnectorModalCode(null);
+      setConnectorModalProject(null);
     } catch (err: any) {
       onShowToast(err?.message || '存入连接器失败');
     } finally {
@@ -267,22 +340,120 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     }
   };
 
-  const tryHandleSaveCommand = async (rawText: string): Promise<boolean> => {
-    const match = rawText.match(
-      /^(?:\/save|\/存入连接器|(?:请)?(?:帮我)?(?:把|将)?(?:上面|刚才|最新|最后|这段)?的?代码(?:存入|保存到)(?:连接器|网盘|邮箱|仓库连接器)?)(?:\s+(.*))?$/i
+  const handleDownloadDeployBundle = async (customBlocks?: Array<{ lang: string; filename?: string; code: string }>) => {
+    const snap = customBlocks
+      ? { files: normalizeBlocksToFiles(customBlocks), readmeContent: '' }
+      : getLatestProjectSnapshot();
+    const projectBaseName =
+      conversation.repoFullName?.split('/')[1] ||
+      conversation.title.replace(/\s+/g, '-') ||
+      'bcai-app';
+    const deployTemplates = buildDeployConfigTemplates(projectBaseName);
+    const { blob, totalFiles } = await createProjectZipBase64(
+      snap.files,
+      deployTemplates,
+      snap.readmeContent || undefined
     );
-    if (!match) return false;
+    const zipName = `bcai-deploy-bundle-${conversation.id.slice(0, 6)}.zip`;
+    triggerBlobDownload(blob, zipName);
+    onShowToast(`已生成并下载部署压缩包 ${zipName}（含 ${totalFiles} 个文件）`);
+    return { zipName, totalFiles, configPaths: deployTemplates.map((t) => t.path), projectCount: snap.files.length };
+  };
 
-    const latestBlocks = [...conversation.messages]
-      .reverse()
-      .filter((m) => m.role === 'assistant')
-      .flatMap((m) => extractCodeBlocks(m.content || ''));
+  const tryHandleSaveCommand = async (rawText: string): Promise<boolean> => {
+    const trimmed = rawText.trim();
+    const snap = getLatestProjectSnapshot();
 
-    if (latestBlocks.length === 0) {
-      if (/^\/(?:save|存入连接器)\b/i.test(rawText.trim())) {
+    // 1. Chat command: generate deploy config files / deploy .zip archive
+    if (
+      /^\/deploy\b|^\/生成部署/i.test(trimmed) ||
+      /(?:生成|打包|导出|下载).{0,8}(?:部署文件|部署配置|部署压缩包|部署包|docker部署文件)/i.test(trimmed)
+    ) {
+      const res = await handleDownloadDeployBundle();
+      const summaryLines = res.configPaths.map((p) => `- \`${p}\``).join('\n');
+      onAppendLocalExchange?.(
+        rawText,
+        `✅ 已为当前会话生成完整部署包 **\`${res.zipName}\`** 并触发浏览器下载（共打包 ${res.totalFiles} 个文件，含项目代码 ${res.projectCount} 个 + 8 份多云部署配置）：\n\n` +
+          `${summaryLines}\n\n` +
+          `> 提示：Docker 与 Fly.io 默认监听端口 \`3000\`，容器内存建议至少 **512MB**（容器内执行编译建议 **1GB**）。`
+      );
+      return true;
+    }
+
+    // 2. Chat command: push full project to Git Repo
+    if (
+      /^\/push\b|^\/推送仓库/i.test(trimmed) ||
+      /(?:把|将)?(?:整个|当前|上面|刚才|这个)?项目(?:代码)?(?:保存|推送|提交)(?:到|至)(?:代码)?仓库/i.test(trimmed)
+    ) {
+      if (!isAdmin) {
+        onAppendLocalExchange?.(rawText, '⚠️ 推送项目到代码仓库仅限管理员使用，请先在右上角登录后重试。');
+        return true;
+      }
+      if (snap.files.length === 0) {
+        onAppendLocalExchange?.(rawText, '当前对话尚未生成可推送的代码项目，请先生成项目代码后再发送「保存项目到仓库」。');
+        return true;
+      }
+      if (!onBatchPushBlocksToRepo) return false;
+      onBatchPushBlocksToRepo(snap.blocks);
+      onAppendLocalExchange?.(
+        rawText,
+        `🚀 已提取当前项目共 **${snap.files.length}** 个文件并触发推送至仓库（${conversation.repoFullName || '当前绑定的 Git 仓库'}）：\n\n` +
+          snap.files.map((f) => `- \`${f.path}\``).join('\n')
+      );
+      return true;
+    }
+
+    // 3. Chat command: send project via Email (Resend connector)
+    if (
+      /^\/email\b|^\/发送邮件/i.test(trimmed) ||
+      /(?:把|将)?(?:整个|当前|上面|刚才|这个)?项目(?:代码)?发送(?:到)?邮件|发邮件给/i.test(trimmed)
+    ) {
+      if (!isAdmin) {
+        onAppendLocalExchange?.(rawText, '⚠️ 发送项目邮件功能仅限管理员使用，请先登录管理员账号。');
+        return true;
+      }
+      if (snap.files.length === 0) {
+        onAppendLocalExchange?.(rawText, '当前对话暂无可发送的项目代码，请先生成代码后再发送邮件指令。');
+        return true;
+      }
+      const resendConn =
+        connectors.find((c) => c.presetKey === 'resend' && c.status === 'connected') ||
+        connectors.find((c) => c.presetKey === 'resend');
+      if (!resendConn || !onSaveProjectToConnector) {
         onAppendLocalExchange?.(
           rawText,
-          '当前对话中还没有可保存的代码块，请先让 AI 生成代码后再发送 `/save` 或点击代码块右上角的「存入连接器」。'
+          '当前尚未接入 **Resend 邮件连接器**。请先前往左侧「连接器中心」添加 Resend 连接器（填写发件邮箱、API Key 与默认收件人），之后即可在对话中直接输入 `把项目发送邮件` 或 `/email 收件@example.com`。'
+        );
+        return true;
+      }
+      const emailMatch = trimmed.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+      try {
+        const res = await onSaveProjectToConnector(resendConn.id, 'bcai-code', snap.files, {
+          includeZip: true,
+          zipFilename: `bcai-project-${conversation.id.slice(0, 6)}.zip`,
+          recipientEmail: emailMatch?.[0] || resendConn.extraConfig || resendConn.usernameOrId,
+        });
+        onAppendLocalExchange?.(
+          rawText,
+          `📧 已将完整项目（共 ${snap.files.length} 个文件，并打包为 \`.zip\` 附件）通过 **${resendConn.name}** 发送邮件：\n\n- 发送结果：${res.message}`
+        );
+      } catch (err: any) {
+        onAppendLocalExchange?.(rawText, `❌ 发送项目邮件失败：${err?.message || '请检查 Resend 连接器设置'}`);
+      }
+      return true;
+    }
+
+    // 4. Chat command: save full project to Cloud Disk / Connector
+    const saveMatch = trimmed.match(
+      /^(?:\/save|\/存入连接器|(?:请)?(?:帮我)?(?:把|将)?(?:整个|当前|上面|刚才|最新|最后|这段)?的?(?:项目|代码)(?:存入|保存到)(?:连接器|网盘|Alist|WebDAV|OneDrive|Google Drive))(?:[\s:：]+(.*))?$/i
+    );
+    if (!saveMatch) return false;
+
+    if (snap.files.length === 0) {
+      if (/^\/(?:save|存入连接器)\b/i.test(trimmed)) {
+        onAppendLocalExchange?.(
+          rawText,
+          '当前对话中还没有可保存的项目代码，请先让 AI 生成代码后再发送 `/save` 或使用输入框左下方「一键推送」。'
         );
         return true;
       }
@@ -290,46 +461,43 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     }
 
     if (!isAdmin) {
-      onAppendLocalExchange?.(rawText, '⚠️ 存入连接器功能仅限管理员使用，请先在右上角登录后重试。');
+      onAppendLocalExchange?.(rawText, '⚠️ 保存项目到网盘/连接器功能仅限管理员使用，请先在右上角登录后重试。');
       return true;
     }
 
-    if (connectors.length === 0 || !onSaveCodeToConnector) {
+    const diskConns = connectors.filter((c) => c.presetKey !== 'resend');
+    if (diskConns.length === 0 || !onSaveProjectToConnector) {
       onAppendLocalExchange?.(
         rawText,
-        '当前尚未接入任何连接器。请先进入左侧「连接器中心」添加 Alist / WebDAV / OneDrive / Google Drive / Webhook 连接器并测试连通，之后即可通过 `/save 文件名.ts` 或代码块右上角「存入连接器」直接保存代码。'
+        '当前尚未接入任何网盘或文件连接器。请先进入左侧「连接器中心」添加 Alist / WebDAV / OneDrive / Google Drive / Webhook 连接器并测试连通，之后即可通过「保存项目到网盘」或 `/save` 一键将全部项目文件与压缩包存入网盘。'
       );
       return true;
     }
 
-    const arg = (match[1] || '').trim();
-    const latest = latestBlocks[0];
-    const ext = LANG_EXT_MAP[latest.lang.toLowerCase()] || latest.lang || 'txt';
+    const arg = (saveMatch[1] || '').trim();
     const matchedConn =
-      connectors.find((c) => arg && c.name.toLowerCase().includes(arg.toLowerCase())) ||
-      connectors.find((c) => c.status === 'connected') ||
-      connectors[0];
-
-    const customFile =
-      arg && /\.[a-z0-9]{1,8}$/i.test(arg)
-        ? arg.split(/\s+/).find((t) => /\.[a-z0-9]{1,8}$/i.test(t)) || latest.filename?.split('/').pop() || `code-${Date.now().toString().slice(-5)}.${ext}`
-        : latest.filename?.split('/').pop() || `code-${Date.now().toString().slice(-5)}.${ext}`;
+      diskConns.find((c) => arg && c.name.toLowerCase().includes(arg.toLowerCase())) ||
+      diskConns.find((c) => c.status === 'connected') ||
+      diskConns[0];
 
     try {
-      const res = await onSaveCodeToConnector(
+      const res = await onSaveProjectToConnector(
         matchedConn.id,
-        customFile,
         matchedConn.extraConfig || 'bcai-code',
-        latest.code,
-        latest.lang
+        snap.files,
+        {
+          includeZip: true,
+          zipFilename: `bcai-project-${conversation.id.slice(0, 6)}.zip`,
+        }
       );
       onAppendLocalExchange?.(
         rawText,
-        `✅ 已通过对话指令将最近生成的代码（\`${customFile}\`，${latest.code.length} 字符）存入连接器 **${matchedConn.name}**。\n\n- 保存结果：${res.message}\n- 提示：你也可以随时点击任意代码块右上角的 **「存入连接器」** 指定文件名与目录。`
+        `✅ 已通过对话指令将当前全部项目代码（共 **${snap.files.length}** 个文件 + \`.zip\` 压缩包）保存至连接器 **${matchedConn.name}**：\n\n` +
+          `- 保存结果：${res.message}\n` +
+          snap.files.map((f) => `- \`${f.path}\``).join('\n')
       );
-      onShowToast(res.message);
     } catch (err: any) {
-      onAppendLocalExchange?.(rawText, `❌ 存入连接器失败：${err?.message || '请检查连接器凭证或网络连通状态'}`);
+      onAppendLocalExchange?.(rawText, `❌ 保存项目到连接器失败：${err?.message || '请检查连接器凭证或网络连通状态'}`);
     }
     return true;
   };
@@ -591,192 +759,244 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
   return (
     <div className="flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden relative">
-      {/* Live Project Writing Status Indicator Lights */}
-      <ProjectStatusLights
-        mode={conversation.mode}
-        phase={writePhase}
-        isStreaming={isStreaming}
-        modelId={conversation.modelId}
-        activeStreamModel={activeStreamModel}
-        providerStatus={providerStatus}
-        streamStartedAt={streamStartedAt}
-        codeBlockCount={projectMetrics.codeBlockCount}
-        codeFileNames={projectMetrics.codeFileNames}
-        totalCodeLines={projectMetrics.totalCodeLines}
-        generatedChars={projectMetrics.generatedChars}
-        hasUnclosedCode={projectMetrics.hasUnclosed}
-        autoContinue={autoContinue}
-        autoContinueRound={autoContinueRound}
-        completenessDetail={completenessDetail || lastCompleteness?.detail}
-        onToggleAutoContinue={onToggleAutoContinue}
-        onExportProjectZip={handleDownloadConversationZip}
-        canExportZip={projectMetrics.sessionBlockCount > 0}
-      />
+      {/* Collapsible Top Conversation Info Area (Controlled by Header "对话信息" Button) */}
+      {topInfoExpanded && (
+        <div className="shrink-0">
+          <ProjectStatusLights
+            mode={conversation.mode}
+            phase={writePhase}
+            isStreaming={isStreaming}
+            modelId={conversation.modelId}
+            activeStreamModel={activeStreamModel}
+            providerStatus={providerStatus}
+            streamStartedAt={streamStartedAt}
+            codeBlockCount={projectMetrics.codeBlockCount}
+            codeFileNames={projectMetrics.codeFileNames}
+            totalCodeLines={projectMetrics.totalCodeLines}
+            generatedChars={projectMetrics.generatedChars}
+            hasUnclosedCode={projectMetrics.hasUnclosed}
+            autoContinue={autoContinue}
+            autoContinueRound={autoContinueRound}
+            completenessDetail={completenessDetail || lastCompleteness?.detail}
+            onToggleAutoContinue={onToggleAutoContinue}
+            onExportProjectZip={handleDownloadConversationZip}
+            canExportZip={projectMetrics.sessionBlockCount > 0}
+          />
 
-      {/* Per-Conversation Repository Connection & Inspection Bar */}
-      {(conversation.mode === 'code' || conversation.mode === 'repo' || Boolean(conversation.repoFullName)) && (
-        <div className="border-b wb-border wb-bg px-3 sm:px-4 py-1.5 text-xs shrink-0">
-          <div className="max-w-3xl mx-auto flex flex-wrap items-center justify-between gap-2">
-            {conversation.repoFullName ? (
-              <>
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
-                  <GitBranch className="w-3.5 h-3.5 wb-accent-text shrink-0" />
-                  <span className="font-mono font-medium wb-ink truncate">
-                    {conversation.repoFullName}
-                  </span>
-                  <span className="text-[11px] font-mono wb-muted shrink-0">
-                    @{conversation.repoBranch || 'main'}
-                  </span>
-                  {conversation.repoInspection && (
-                    <button
-                      type="button"
-                      onClick={() => setInspectExpanded((v) => !v)}
-                      className="px-2 py-0.5 rounded border wb-border wb-panel text-[11px] wb-accent-text inline-flex items-center gap-1 shrink-0"
-                    >
-                      <FolderGit2 className="w-3 h-3" />
-                      <span>
-                        已检查 ({conversation.repoInspection.fileCount} 文件)
+          {(conversation.mode === 'code' || conversation.mode === 'repo' || Boolean(conversation.repoFullName)) && (
+            <div className="border-b wb-border wb-bg px-3 sm:px-4 py-1.5 text-xs">
+              <div className="max-w-3xl mx-auto flex flex-wrap items-center justify-between gap-2">
+                {conversation.repoFullName ? (
+                  <>
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                      <GitBranch className="w-3.5 h-3.5 wb-accent-text shrink-0" />
+                      <span className="font-mono font-medium wb-ink truncate">
+                        {conversation.repoFullName}
                       </span>
-                      {inspectExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-                    </button>
-                  )}
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {onInspectConvRepo && isAdmin && (
-                    <button
-                      type="button"
-                      onClick={onInspectConvRepo}
-                      className="h-7 px-2 rounded border wb-border wb-panel text-[11px] wb-ink hover:opacity-80 inline-flex items-center gap-1"
-                      title="重新扫描仓库结构"
-                    >
-                      <RefreshCw className="w-3 h-3" />
-                      <span>检查项目</span>
-                    </button>
-                  )}
-                  {onDisconnectConvRepo && (
-                    <button
-                      type="button"
-                      onClick={onDisconnectConvRepo}
-                      className="h-7 px-2 rounded border wb-border wb-panel text-[11px] text-red-600 dark:text-red-400 hover:opacity-80 inline-flex items-center gap-1"
-                      title="断开当前对话关联的仓库"
-                    >
-                      <Unlink className="w-3 h-3" />
-                      <span>断开仓库</span>
-                    </button>
-                  )}
-                </div>
-              </>
-            ) : (
-              <>
-                <div className="flex items-center gap-2 min-w-0 wb-muted">
-                  <span className="w-2 h-2 rounded-full bg-slate-400 shrink-0" />
-                  <GitBranch className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">当前对话尚未绑定代码仓库（可单对话独立连接，连接时支持自动巡检项目结构）</span>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {isAdmin && onConnectConvRepo ? (
-                    <button
-                      type="button"
-                      onClick={() => setRepoPickerOpen((v) => !v)}
-                      className="h-7 px-2.5 rounded border wb-border wb-panel text-[11px] font-medium wb-accent-text inline-flex items-center gap-1"
-                    >
-                      <Link2 className="w-3 h-3" />
-                      <span>{repoPickerOpen ? '收起连接' : '连接仓库'}</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={isAdmin ? onOpenRepoTab : onOpenAuthModal}
-                      className="h-7 px-2.5 rounded border wb-border wb-panel text-[11px] wb-accent-text"
-                    >
-                      {isAdmin ? '去仓库授权' : '管理员登录后连接'}
-                    </button>
-                  )}
-                </div>
-              </>
-            )}
-          </div>
+                      <span className="text-[11px] font-mono wb-muted shrink-0">
+                        @{conversation.repoBranch || 'main'}
+                      </span>
+                      {conversation.repoInspection && (
+                        <button
+                          type="button"
+                          onClick={() => setInspectExpanded((v) => !v)}
+                          className="px-2 py-0.5 rounded border wb-border wb-panel text-[11px] wb-accent-text inline-flex items-center gap-1 shrink-0"
+                        >
+                          <FolderGit2 className="w-3 h-3" />
+                          <span>已检查 ({conversation.repoInspection.fileCount} 文件)</span>
+                          {inspectExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {onInspectConvRepo && isAdmin && (
+                        <button
+                          type="button"
+                          onClick={onInspectConvRepo}
+                          className="h-7 px-2 rounded border wb-border wb-panel text-[11px] wb-ink hover:opacity-80 inline-flex items-center gap-1"
+                          title="重新扫描仓库结构"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>检查项目</span>
+                        </button>
+                      )}
+                      {onDisconnectConvRepo && (
+                        <button
+                          type="button"
+                          onClick={onDisconnectConvRepo}
+                          className="h-7 px-2 rounded border wb-border wb-panel text-[11px] text-red-600 dark:text-red-400 hover:opacity-80 inline-flex items-center gap-1"
+                          title="断开当前对话关联的仓库"
+                        >
+                          <Unlink className="w-3 h-3" />
+                          <span>断开仓库</span>
+                        </button>
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-2 min-w-0 wb-muted">
+                      <span className="w-2 h-2 rounded-full bg-slate-400 shrink-0" />
+                      <GitBranch className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">当前对话尚未绑定代码仓库（可单对话独立连接，连接时支持自动巡检项目结构）</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {isAdmin && onConnectConvRepo ? (
+                        <button
+                          type="button"
+                          onClick={() => setRepoPickerOpen((v) => !v)}
+                          className="h-7 px-2.5 rounded border wb-border wb-panel text-[11px] font-medium wb-accent-text inline-flex items-center gap-1"
+                        >
+                          <Link2 className="w-3 h-3" />
+                          <span>{repoPickerOpen ? '收起连接' : '连接仓库'}</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={isAdmin ? onOpenRepoTab : onOpenAuthModal}
+                          className="h-7 px-2.5 rounded border wb-border wb-panel text-[11px] wb-accent-text"
+                        >
+                          {isAdmin ? '去仓库授权' : '管理员登录后连接'}
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
 
-          {repoPickerOpen && isAdmin && onConnectConvRepo && (
-            <form
-              onSubmit={handleConnectConvRepoSubmit}
-              className="max-w-3xl mx-auto mt-2 pt-2 border-t wb-border flex flex-wrap items-center gap-2"
-            >
-              {gitRepos.length > 0 && (
-                <select
-                  value={repoInput}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setRepoInput(val);
-                    const found = gitRepos.find((r) => r.full_name === val);
-                    if (found) setRepoBranchInput(found.default_branch);
-                  }}
-                  className="h-8 px-2 rounded border wb-border wb-panel text-xs font-mono wb-ink max-w-[200px]"
+              {repoPickerOpen && isAdmin && onConnectConvRepo && (
+                <form
+                  onSubmit={handleConnectConvRepoSubmit}
+                  className="max-w-3xl mx-auto mt-2 pt-2 border-t wb-border flex flex-wrap items-center gap-2"
                 >
-                  <option value="">从已授权仓库选择...</option>
-                  {gitRepos.map((r) => (
-                    <option key={String(r.id)} value={r.full_name}>
-                      {r.full_name}
-                    </option>
-                  ))}
-                </select>
+                  {gitRepos.length > 0 && (
+                    <select
+                      value={repoInput}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setRepoInput(val);
+                        const found = gitRepos.find((r) => r.full_name === val);
+                        if (found) setRepoBranchInput(found.default_branch);
+                      }}
+                      className="h-8 px-2 rounded border wb-border wb-panel text-xs font-mono wb-ink max-w-[200px]"
+                    >
+                      <option value="">从已授权仓库选择...</option>
+                      {gitRepos.map((r) => (
+                        <option key={String(r.id)} value={r.full_name}>
+                          {r.full_name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <input
+                    type="text"
+                    required
+                    value={repoInput}
+                    onChange={(e) => setRepoInput(e.target.value)}
+                    placeholder="输入仓库 owner/repo"
+                    className="flex-1 min-w-[160px] h-8 px-2.5 rounded border wb-border wb-panel text-xs font-mono wb-ink"
+                  />
+                  <input
+                    type="text"
+                    value={repoBranchInput}
+                    onChange={(e) => setRepoBranchInput(e.target.value)}
+                    placeholder="分支 (默认 main/默认)"
+                    className="w-28 h-8 px-2.5 rounded border wb-border wb-panel text-xs font-mono wb-ink"
+                  />
+                  <button
+                    type="submit"
+                    disabled={connectingRepo || !repoInput.trim()}
+                    className="h-8 px-3 rounded wb-accent text-xs font-medium disabled:opacity-40"
+                  >
+                    {connectingRepo ? '连接检查中...' : '确认连接并巡检'}
+                  </button>
+                </form>
               )}
-              <input
-                type="text"
-                required
-                value={repoInput}
-                onChange={(e) => setRepoInput(e.target.value)}
-                placeholder="输入仓库 owner/repo"
-                className="flex-1 min-w-[160px] h-8 px-2.5 rounded border wb-border wb-panel text-xs font-mono wb-ink"
-              />
-              <input
-                type="text"
-                value={repoBranchInput}
-                onChange={(e) => setRepoBranchInput(e.target.value)}
-                placeholder="分支 (默认 main/默认)"
-                className="w-28 h-8 px-2.5 rounded border wb-border wb-panel text-xs font-mono wb-ink"
-              />
-              <button
-                type="submit"
-                disabled={connectingRepo || !repoInput.trim()}
-                className="h-8 px-3 rounded wb-accent text-xs font-medium disabled:opacity-40"
-              >
-                {connectingRepo ? '连接检查中...' : '确认连接并巡检'}
-              </button>
-            </form>
-          )}
 
-          {inspectExpanded && conversation.repoInspection && (
-            <div className="max-w-3xl mx-auto mt-2 rounded-lg border wb-border wb-panel p-2.5 space-y-1.5 text-[11px]">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-semibold wb-ink">
-                  仓库结构巡检报告（{conversation.repoInspection.repoFullName} · @{conversation.repoInspection.branch}）
-                </span>
-                <span className="wb-muted">巡检时间：{formatTimeShort(conversation.repoInspection.inspectedAt)}</span>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                <span className="px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-700 dark:text-blue-300 font-medium">
-                  共 {conversation.repoInspection.fileCount} 个文件
-                </span>
-                {conversation.repoInspection.frameworks.map((fw) => (
-                  <span key={fw} className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-mono">
-                    {fw}
-                  </span>
-                ))}
-              </div>
-              {conversation.repoInspection.topDirs.length > 0 && (
-                <div className="wb-muted font-mono truncate">
-                  目录：{conversation.repoInspection.topDirs.join(' · ')}
-                </div>
-              )}
-              {conversation.repoInspection.manifestSummary && (
-                <div className="wb-muted font-mono line-clamp-2">
-                  摘要：{conversation.repoInspection.manifestSummary}
+              {inspectExpanded && conversation.repoInspection && (
+                <div className="max-w-3xl mx-auto mt-2 rounded-lg border wb-border wb-panel p-2.5 space-y-1.5 text-[11px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold wb-ink">
+                      仓库结构巡检报告（{conversation.repoInspection.repoFullName} · @{conversation.repoInspection.branch}）
+                    </span>
+                    <span className="wb-muted">巡检时间：{formatTimeShort(conversation.repoInspection.inspectedAt)}</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <span className="px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-700 dark:text-blue-300 font-medium">
+                      共 {conversation.repoInspection.fileCount} 个文件
+                    </span>
+                    {conversation.repoInspection.frameworks.map((fw) => (
+                      <span key={fw} className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-mono">
+                        {fw}
+                      </span>
+                    ))}
+                  </div>
+                  {conversation.repoInspection.topDirs.length > 0 && (
+                    <div className="wb-muted font-mono truncate">
+                      目录：{conversation.repoInspection.topDirs.join(' · ')}
+                    </div>
+                  )}
+                  {conversation.repoInspection.manifestSummary && (
+                    <div className="wb-muted font-mono line-clamp-2">
+                      摘要：{conversation.repoInspection.manifestSummary}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
           )}
+
+          {/* Quick Session Actions inside Collapsible Top Info Area */}
+          <div className="border-b wb-border wb-panel/60 px-3 sm:px-4 py-1.5 text-[11px]">
+            <div className="max-w-3xl mx-auto flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 wb-muted min-w-0">
+                <span className="font-medium wb-ink truncate max-w-[180px]" title={conversation.title}>
+                  {conversation.title}
+                </span>
+                <span>· {conversation.messages.length} 条消息</span>
+                {activeModel?.name && <span className="hidden sm:inline truncate">· {activeModel.name}</span>}
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={onCopyConversation}
+                  disabled={conversation.messages.length === 0}
+                  className="h-7 px-2.5 rounded border wb-border wb-panel wb-ink hover:opacity-80 inline-flex items-center gap-1 disabled:opacity-40"
+                  title="一键复制当前完整对话记录"
+                >
+                  <Copy className="w-3 h-3 wb-accent-text" />
+                  <span>复制对话</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onTogglePauseSession}
+                  className={`h-7 px-2.5 rounded border inline-flex items-center gap-1 ${
+                    conversation.status === 'paused' || isStreaming
+                      ? 'border-amber-400 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
+                      : 'wb-border wb-panel wb-ink hover:opacity-80'
+                  }`}
+                >
+                  {isStreaming ? (
+                    <>
+                      <Square className="w-3 h-3 fill-current" />
+                      <span>停止输出</span>
+                    </>
+                  ) : conversation.status === 'paused' ? (
+                    <>
+                      <Play className="w-3 h-3" />
+                      <span>恢复会话</span>
+                    </>
+                  ) : (
+                    <>
+                      <Pause className="w-3 h-3" />
+                      <span>暂停会话</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       )}
 
@@ -973,10 +1193,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                         isStreamingMessage={isStreamingThis}
                         autoCollapseCode={codingFeatures.autoCollapseCode}
                         siblingBlocks={blocks}
-                        onSaveCodeToDb={isAdmin ? onSaveCodeToDb : undefined}
-                        onSendCodeToRepo={isAdmin ? onSendCodeToRepo : undefined}
-                        onSaveCodeToConnector={isAdmin && onSaveCodeToConnector ? openConnectorPicker : undefined}
-                        repoConnected={effectiveRepoConnected}
                       />
 
                       {/* Pre-write Plan Confirmation Quick Action Bar */}
@@ -1042,18 +1258,54 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                               );
                             })}
                           </div>
-                          {isAdmin && effectiveRepoConnected && onBatchPushBlocksToRepo && (
-                            <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t wb-border">
+                        </div>
+                      )}
+
+                      {/* Project-Level 1-Click Actions for the Entire Generated Project */}
+                      {!isStreamingThis && blocks.length > 0 && (
+                        <div className="rounded-xl border wb-border wb-bg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-medium wb-ink inline-flex items-center gap-1.5">
+                            <FileArchive className="w-3.5 h-3.5 wb-accent-text" />
+                            <span>项目整包操作 ({blocks.length} 文件)：</span>
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadMessageZip(m)}
+                              className="h-7 px-2.5 rounded-lg border wb-border wb-panel text-[11px] font-medium wb-ink hover:opacity-80 inline-flex items-center gap-1"
+                            >
+                              <Download className="w-3 h-3 wb-accent-text" />
+                              <span>下载全部代码 (.zip)</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDownloadDeployBundle(blocks)}
+                              className="h-7 px-2.5 rounded-lg border wb-border wb-panel text-[11px] font-medium wb-ink hover:opacity-80 inline-flex items-center gap-1"
+                            >
+                              <Rocket className="w-3 h-3 text-blue-600 dark:text-blue-400" />
+                              <span>生成部署包 (.zip)</span>
+                            </button>
+                            {isAdmin && onSaveProjectToConnector && (
+                              <button
+                                type="button"
+                                onClick={() => openProjectConnectorPicker(blocks)}
+                                className="h-7 px-2.5 rounded-lg border wb-border wb-panel text-[11px] font-medium wb-ink hover:opacity-80 inline-flex items-center gap-1"
+                              >
+                                <Plug className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                                <span>全项目存连接器</span>
+                              </button>
+                            )}
+                            {isAdmin && effectiveRepoConnected && onBatchPushBlocksToRepo && (
                               <button
                                 type="button"
                                 onClick={() => onBatchPushBlocksToRepo(blocks)}
                                 className="h-7 px-2.5 rounded-lg wb-accent text-[11px] font-medium inline-flex items-center gap-1"
                               >
                                 <GitBranch className="w-3 h-3" />
-                                <span>批量保存到已连接仓库</span>
+                                <span>全项目推仓库</span>
                               </button>
-                            </div>
-                          )}
+                            )}
+                          </div>
                         </div>
                       )}
 
@@ -1064,14 +1316,34 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                               ? `包含 ${blocks.length} 个代码文件/模块`
                               : `文本回复 · ${m.content.length} 字`}
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => handleDownloadMessageZip(m)}
-                            className="inline-flex items-center gap-1 wb-accent-text hover:underline font-medium"
-                          >
-                            <FileArchive className="w-3.5 h-3.5" />
-                            <span>打包下载 ZIP</span>
-                          </button>
+                          <div className="flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard?.writeText(m.content || '').then(() => {
+                                  setCopiedMsgId(m.id);
+                                  onShowToast('已复制本条回复全文');
+                                  setTimeout(() => setCopiedMsgId(''), 1500);
+                                });
+                              }}
+                              className="inline-flex items-center gap-1 wb-muted hover:wb-ink"
+                            >
+                              {copiedMsgId === m.id ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                              <span>{copiedMsgId === m.id ? '已复制' : '复制回复'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadMessageZip(m)}
+                              className="inline-flex items-center gap-1 wb-accent-text hover:underline font-medium"
+                            >
+                              <FileArchive className="w-3.5 h-3.5" />
+                              <span>打包下载 ZIP</span>
+                            </button>
+                          </div>
                         </div>
                       )}
                     </div>
@@ -1382,8 +1654,112 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             className="hidden"
           />
 
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 px-0.5">
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 px-0.5 relative">
+            {/* Popover Menu for Left-of-Upload 1-Click Push Button (No Chat Message Needed) */}
+            {pushMenuOpen && (
+              <div className="absolute left-0 bottom-12 z-30 w-72 sm:w-80 rounded-xl border wb-border wb-panel shadow-xl p-2 space-y-1 text-xs">
+                <div className="flex items-center justify-between px-2 py-1 border-b wb-border">
+                  <span className="font-semibold wb-ink">无需对话 · 一键项目直推</span>
+                  <button
+                    type="button"
+                    onClick={() => setPushMenuOpen(false)}
+                    className="p-0.5 wb-muted hover:wb-ink"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPushMenuOpen(false);
+                    const snap = getLatestProjectSnapshot();
+                    if (snap.files.length === 0) {
+                      onShowToast('当前对话尚无已生成的代码项目');
+                      return;
+                    }
+                    if (!isAdmin) {
+                      onOpenAuthModal?.();
+                      return;
+                    }
+                    onBatchPushBlocksToRepo?.(snap.blocks);
+                  }}
+                  className="w-full px-2.5 py-2 rounded-lg text-left wb-ink hover:bg-black/5 dark:hover:bg-white/5 flex items-center gap-2"
+                >
+                  <GitBranch className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                  <span>一键推送全项目到代码仓库</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPushMenuOpen(false);
+                    const snap = getLatestProjectSnapshot();
+                    if (snap.files.length === 0) {
+                      onShowToast('当前对话尚无已生成的代码项目');
+                      return;
+                    }
+                    if (!isAdmin) {
+                      onOpenAuthModal?.();
+                      return;
+                    }
+                    openProjectConnectorPicker(snap.blocks);
+                  }}
+                  className="w-full px-2.5 py-2 rounded-lg text-left wb-ink hover:bg-black/5 dark:hover:bg-white/5 flex items-center gap-2"
+                >
+                  <Plug className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span>一键保存全项目到连接器（网盘）</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPushMenuOpen(false);
+                    const snap = getLatestProjectSnapshot();
+                    if (snap.files.length === 0) {
+                      onShowToast('当前对话尚无已生成的代码项目');
+                      return;
+                    }
+                    if (!isAdmin) {
+                      onOpenAuthModal?.();
+                      return;
+                    }
+                    openProjectConnectorPicker(snap.blocks, 'resend');
+                  }}
+                  className="w-full px-2.5 py-2 rounded-lg text-left wb-ink hover:bg-black/5 dark:hover:bg-white/5 flex items-center gap-2"
+                >
+                  <Mail className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                  <span>一键发送全项目邮件（Resend）</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPushMenuOpen(false);
+                    void handleDownloadDeployBundle();
+                  }}
+                  className="w-full px-2.5 py-2 rounded-lg text-left wb-ink hover:bg-black/5 dark:hover:bg-white/5 flex items-center gap-2"
+                >
+                  <Rocket className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span>一键生成项目部署包 (.zip)</span>
+                </button>
+              </div>
+            )}
+
             <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto no-scrollbar max-w-full py-0.5">
+              {/* 1-Click Push Button Placed Immediately to the Left of Upload Button */}
+              <button
+                type="button"
+                onClick={() => setPushMenuOpen((v) => !v)}
+                className={`h-9 px-2.5 sm:px-3 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                  pushMenuOpen ? 'border-blue-600 wb-tint wb-accent-text' : 'wb-border wb-panel wb-ink hover:opacity-80'
+                }`}
+                title="无需发送对话，直接一键保存或推送项目到仓库、网盘或发送邮件"
+              >
+                <UploadCloud className="w-3.5 h-3.5 wb-accent-text" />
+                <span>一键推送</span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
@@ -1409,6 +1785,17 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
               <button
                 type="button"
+                onClick={onCopyConversation}
+                disabled={conversation.messages.length === 0}
+                className="h-9 px-2.5 sm:px-3 rounded-lg border wb-border wb-panel text-xs font-medium wb-ink hover:opacity-80 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40"
+                title="一键复制当前完整对话"
+              >
+                <Copy className="w-3.5 h-3.5 wb-accent-text" />
+                <span>复制对话</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => {
                   setTrayTab('scratchpad');
                   setTrayOpen((prev) => (prev && trayTab === 'scratchpad' ? false : true));
@@ -1419,36 +1806,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               >
                 <StickyNote className="w-3.5 h-3.5 wb-accent-text" />
                 <span>草稿板</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  if (isStreaming) onStopStream();
-                  else onTogglePauseSession();
-                }}
-                className={`h-9 px-2.5 sm:px-3 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
-                  conversation.status === 'paused' || isStreaming
-                    ? 'border-amber-400 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
-                    : 'wb-border wb-panel wb-ink'
-                }`}
-              >
-                {isStreaming ? (
-                  <>
-                    <Square className="w-3.5 h-3.5 fill-current" />
-                    <span>暂停输出</span>
-                  </>
-                ) : conversation.status === 'paused' ? (
-                  <>
-                    <Play className="w-3.5 h-3.5" />
-                    <span>恢复会话</span>
-                  </>
-                ) : (
-                  <>
-                    <Pause className="w-3.5 h-3.5" />
-                    <span>暂停</span>
-                  </>
-                )}
               </button>
             </div>
 
@@ -1461,18 +1818,18 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         </div>
       </div>
 
-      {/* Save Code to Connector Picker Modal */}
-      {connectorModalCode && (
+      {/* Save Full Project to Connector Modal */}
+      {connectorModalProject && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-3">
           <div className="w-full max-w-md rounded-xl border wb-border wb-panel shadow-xl overflow-hidden">
             <div className="flex items-center justify-between px-4 py-3 border-b wb-border">
               <div className="flex items-center gap-2 text-sm font-semibold wb-ink">
                 <Plug className="w-4 h-4 wb-accent-text" />
-                <span>将代码存入连接器</span>
+                <span>{connectorModalProject.title}</span>
               </div>
               <button
                 type="button"
-                onClick={() => setConnectorModalCode(null)}
+                onClick={() => setConnectorModalProject(null)}
                 className="p-1.5 rounded-lg wb-muted hover:wb-ink"
               >
                 <X className="w-4 h-4" />
@@ -1486,7 +1843,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      setConnectorModalCode(null);
+                      setConnectorModalProject(null);
                       onOpenConnectorsTab();
                     }}
                     className="h-9 px-4 rounded-lg wb-accent text-xs font-medium"
@@ -1504,7 +1861,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     onChange={(e) => {
                       setSelectedConnectorId(e.target.value);
                       const c = connectors.find((x) => x.id === e.target.value);
-                      if (c?.extraConfig) setSaveTargetDir(c.extraConfig);
+                      if (c?.presetKey === 'resend') {
+                        setRecipientEmailInput(c.extraConfig || c.usernameOrId || '');
+                      } else if (c?.extraConfig) {
+                        setSaveTargetDir(c.extraConfig);
+                      }
                     }}
                     className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs wb-ink"
                   >
@@ -1516,17 +1877,19 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   </select>
                 </label>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {connectors.find((c) => c.id === selectedConnectorId)?.presetKey === 'resend' ? (
                   <label className="flex flex-col gap-1 text-xs wb-muted">
-                    <span>保存文件名</span>
+                    <span>收件人邮箱</span>
                     <input
-                      type="text"
+                      type="email"
                       required
-                      value={saveFilename}
-                      onChange={(e) => setSaveFilename(e.target.value)}
+                      value={recipientEmailInput}
+                      onChange={(e) => setRecipientEmailInput(e.target.value)}
+                      placeholder="name@example.com"
                       className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink"
                     />
                   </label>
+                ) : (
                   <label className="flex flex-col gap-1 text-xs wb-muted">
                     <span>目标目录 / 路径前缀</span>
                     <input
@@ -1537,17 +1900,33 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink"
                     />
                   </label>
-                </div>
+                )}
 
-                <div className="rounded-lg border wb-border wb-bg p-2.5 text-[11px] font-mono wb-muted max-h-24 overflow-hidden">
-                  {connectorModalCode.code.slice(0, 260)}
-                  {connectorModalCode.code.length > 260 ? '…' : ''}
+                <label className="inline-flex items-center gap-2 text-xs wb-ink cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeZipWithSave}
+                    onChange={(e) => setIncludeZipWithSave(e.target.checked)}
+                    className="accent-blue-600"
+                  />
+                  <span>同时打包完整项目 .zip 压缩包一并上传 / 发送</span>
+                </label>
+
+                <div className="rounded-lg border wb-border wb-bg p-2.5 text-[11px] font-mono wb-muted max-h-28 overflow-y-auto space-y-0.5">
+                  <div className="font-sans font-medium wb-ink mb-1">
+                    待写入项目文件清单（共 {connectorModalProject.files.length} 个）：
+                  </div>
+                  {connectorModalProject.files.map((f, i) => (
+                    <div key={i} className="truncate">
+                      • {f.path}
+                    </div>
+                  ))}
                 </div>
 
                 <div className="flex items-center justify-end gap-2 pt-1">
                   <button
                     type="button"
-                    onClick={() => setConnectorModalCode(null)}
+                    onClick={() => setConnectorModalProject(null)}
                     className="h-9 px-3.5 rounded-lg border wb-border text-xs wb-ink"
                   >
                     取消
@@ -1557,7 +1936,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     disabled={savingToConnector}
                     className="h-9 px-4 rounded-lg wb-accent text-xs font-medium disabled:opacity-50"
                   >
-                    {savingToConnector ? '写入中...' : '确认存入连接器'}
+                    {savingToConnector ? '推送写入中...' : '确认整项目存入'}
                   </button>
                 </div>
               </form>

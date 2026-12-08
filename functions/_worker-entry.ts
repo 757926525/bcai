@@ -7,8 +7,9 @@ export default {
     if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/auth/callback')) {
       return handleEdgeRequest(request, env);
     }
-    if (env.ASSETS) {
-      return env.ASSETS.fetch(request);
+    const assetsBinding = env.ASSETS || (env as any).Assets;
+    if (assetsBinding && typeof assetsBinding.fetch === 'function') {
+      return assetsBinding.fetch(request);
     }
     return new Response('Not Found', { status: 404 });
   },

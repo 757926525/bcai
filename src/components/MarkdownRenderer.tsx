@@ -1,16 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, ChevronRight, Copy, Database, Download, Eye, FileCode2, GitBranch, Plug, X } from 'lucide-react';
-import { LANG_EXT_MAP, parseMarkdownSegments } from '../utils/codeBlocks';
+import { Check, ChevronDown, ChevronRight, Copy, Eye, FileCode2, X } from 'lucide-react';
+import { parseMarkdownSegments } from '../utils/codeBlocks';
 
 interface MarkdownRendererProps {
   content: string;
   isStreamingMessage?: boolean;
   autoCollapseCode?: boolean;
   siblingBlocks?: Array<{ lang: string; filename?: string; code: string }>;
-  onSaveCodeToDb?: (code: string, lang: string, filename?: string) => void;
-  onSendCodeToRepo?: (code: string, lang: string, filename?: string) => void;
-  onSaveCodeToConnector?: (code: string, lang: string, filename?: string) => void;
-  repoConnected?: boolean;
 }
 
 function assembleHtmlPreviewDoc(
@@ -135,11 +131,7 @@ const CodeBlock: React.FC<{
   closed: boolean;
   isStreamingMessage?: boolean;
   autoCollapseCode?: boolean;
-  onSaveCodeToDb?: (code: string, lang: string, filename?: string) => void;
-  onSendCodeToRepo?: (code: string, lang: string, filename?: string) => void;
-  onSaveCodeToConnector?: (code: string, lang: string, filename?: string) => void;
   onPreviewHtml?: (code: string, title?: string) => void;
-  repoConnected?: boolean;
 }> = ({
   lang,
   filename,
@@ -147,11 +139,7 @@ const CodeBlock: React.FC<{
   closed,
   isStreamingMessage,
   autoCollapseCode = false,
-  onSaveCodeToDb,
-  onSendCodeToRepo,
-  onSaveCodeToConnector,
   onPreviewHtml,
-  repoConnected,
 }) => {
   const [copied, setCopied] = useState(false);
   const manualToggleRef = useRef(false);
@@ -179,18 +167,6 @@ const CodeBlock: React.FC<{
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     });
-  };
-
-  const handleDownloadSnippet = () => {
-    const ext = LANG_EXT_MAP[(lang || '').toLowerCase()] || 'txt';
-    const downloadName = filename ? filename.split('/').pop() || `bcai-code.${ext}` : `bcai-code.${ext}`;
-    const blob = new Blob([code], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = downloadName;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (
@@ -256,48 +232,6 @@ const CodeBlock: React.FC<{
               <span>运行预览</span>
             </button>
           )}
-          {onSaveCodeToDb && (
-            <button
-              type="button"
-              onClick={() => onSaveCodeToDb(code, lang, filename)}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 transition-colors whitespace-nowrap shrink-0"
-              title="保存代码片段到数据库"
-            >
-              <Database className="w-3.5 h-3.5" />
-              <span>存至文件库</span>
-            </button>
-          )}
-          {onSendCodeToRepo && repoConnected && (
-            <button
-              type="button"
-              onClick={() => onSendCodeToRepo(code, lang, filename)}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 transition-colors whitespace-nowrap shrink-0"
-              title="确认后直接保存到已连接的仓库分支"
-            >
-              <GitBranch className="w-3.5 h-3.5" />
-              <span>保存到仓库</span>
-            </button>
-          )}
-          {onSaveCodeToConnector && (
-            <button
-              type="button"
-              onClick={() => onSaveCodeToConnector(code, lang, filename)}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 transition-colors whitespace-nowrap shrink-0"
-              title="将代码保存到已连接的连接器（网盘/邮箱/Webhook）"
-            >
-              <Plug className="w-3.5 h-3.5" />
-              <span>存入连接器</span>
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={handleDownloadSnippet}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 transition-colors whitespace-nowrap shrink-0"
-            title="下载当前代码块文件"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>下载</span>
-          </button>
           <button
             type="button"
             onClick={handleCopy}
@@ -323,10 +257,6 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
   isStreamingMessage,
   autoCollapseCode = false,
   siblingBlocks,
-  onSaveCodeToDb,
-  onSendCodeToRepo,
-  onSaveCodeToConnector,
-  repoConnected,
 }) => {
   const [previewHtml, setPreviewHtml] = useState<{ code: string; title: string } | null>(null);
 
@@ -376,16 +306,12 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
                 closed={seg.closed}
                 isStreamingMessage={isStreamingMessage}
                 autoCollapseCode={autoCollapseCode}
-                onSaveCodeToDb={onSaveCodeToDb}
-                onSendCodeToRepo={onSendCodeToRepo}
-                onSaveCodeToConnector={onSaveCodeToConnector}
                 onPreviewHtml={(c, t) =>
                   setPreviewHtml({
                     code: assembleHtmlPreviewDoc(c, siblingBlocks),
                     title: t || 'HTML 实时预览',
                   })
                 }
-                repoConnected={repoConnected}
               />
             );
           }

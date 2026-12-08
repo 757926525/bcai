@@ -403,25 +403,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           ) : tab === 'providers' && isAdmin ? (
             <>
-              {/* Site-wide Admin Login Gate Toggle */}
+              {/* Password-Controlled Guest Access Permission Toggle (No Env Vars Required) */}
               <div className="rounded-xl border wb-border wb-bg p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="space-y-1 min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-                      <span className="text-sm font-semibold wb-ink">全站访问限制开关（管理员登录门禁）</span>
+                      <span className="text-sm font-semibold wb-ink">普通用户免登录使用权限开关（管理员密码直控）</span>
                       <span
                         className={`px-2 py-0.5 rounded-md text-[11px] font-medium ${
-                          requireLoginGate
-                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30'
-                            : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                          !requireLoginGate
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                            : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30'
                         }`}
                       >
-                        {requireLoginGate ? '已开启全站拦截' : '已关闭（免登录开放）'}
+                        {!requireLoginGate ? '已打开 · 访客免登录可用编程/绘图' : '已关闭 · 仅管理员有使用权限'}
                       </span>
                     </div>
                     <p className="text-xs wb-muted leading-relaxed">
-                      打开后，未登录的访客将被全屏管理员登录界面挡住主界面（同时后端严格拦截未授权对话、绘图、模型探测与部署下载接口），仅管理员登录后方可使用全部功能。
+                      <strong>无需后台环境变量</strong>，凭管理员密码即可一键切换：打开时，普通用户可免登录使用 AI 编程与绘图；关闭后，全站进入管理员专属模式（未登录者将被全屏登录页拦截）。
                     </p>
                   </div>
 
@@ -442,12 +442,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button
                       type="button"
                       role="switch"
-                      aria-checked={requireLoginGate}
+                      aria-checked={!requireLoginGate}
                       disabled={togglingGate}
                       onClick={async () => {
                         setGateSwitchError('');
                         if (!requireLoginGate && !publicConfig?.hasAdminPassword && gateInitPw.trim().length < 4) {
-                          setGateSwitchError('开启前请先设置至少 4 位管理员密码（或在环境变量中配置 ACCESS_PASSWORD），避免锁死无法解锁。');
+                          setGateSwitchError('关闭普通用户权限前，请先设置至少 4 位管理员密码，避免锁站后无法解锁。');
                           return;
                         }
                         setTogglingGate(true);
@@ -458,24 +458,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           );
                           setGateInitPw('');
                         } catch (err: any) {
-                          setGateSwitchError(err?.message || '切换全站门禁失败');
+                          setGateSwitchError(err?.message || '切换用户权限失败');
                         } finally {
                           setTogglingGate(false);
                         }
                       }}
                       className={`h-9 px-3.5 rounded-lg border text-xs font-medium inline-flex items-center gap-2 transition-colors shrink-0 ${
-                        requireLoginGate
-                          ? 'bg-blue-600 border-blue-600 text-white hover:bg-blue-700'
-                          : 'wb-panel wb-border wb-ink hover:opacity-80'
+                        !requireLoginGate
+                          ? 'bg-emerald-600 border-emerald-600 text-white hover:bg-emerald-700'
+                          : 'bg-amber-600 border-amber-600 text-white hover:bg-amber-700'
                       } disabled:opacity-50`}
                     >
                       <Lock className="w-3.5 h-3.5" />
                       <span>
                         {togglingGate
                           ? '切换中...'
-                          : requireLoginGate
-                          ? '已开启 · 点击关闭'
-                          : '已关闭 · 点击开启'}
+                          : !requireLoginGate
+                          ? '已打开 · 点击关闭'
+                          : '已关闭 · 点击打开'}
                       </span>
                     </button>
                   </div>
@@ -483,7 +483,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 {!requireLoginGate && !publicConfig?.hasAdminPassword && (
                   <div className="pt-2 border-t wb-border flex flex-col sm:flex-row sm:items-center gap-2">
-                    <span className="text-xs wb-muted shrink-0">首次开启需同步设定管理员密码：</span>
+                    <span className="text-xs wb-muted shrink-0">无需后台变量，直接设置管理员密码：</span>
                     <input
                       type="password"
                       value={gateInitPw}

@@ -260,10 +260,12 @@ export const AuthPlanModal: React.FC<AuthPlanModalProps> = ({
                     <div className="text-xs wb-ink space-y-0.5">
                       <div className="font-semibold flex items-center gap-1.5">
                         <Lock className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                        <span>全站访问限制开关（管理员登录门禁）</span>
+                        <span>普通用户免登录使用权限开关（无需后台变量）</span>
                       </div>
                       <div className="wb-muted">
-                        {requireLoginGate ? '已开启：未登录访客将被全屏登录页拦截' : '已关闭：访客免登录即可使用编程与绘图'}
+                        {!requireLoginGate
+                          ? '已打开：普通用户可免登录使用编程与绘图'
+                          : '已关闭：仅管理员登录后可使用全部功能'}
                       </div>
                     </div>
                     <div className="flex items-center gap-2">
@@ -286,7 +288,7 @@ export const AuthPlanModal: React.FC<AuthPlanModalProps> = ({
                           setErr('');
                           setMsg('');
                           if (!requireLoginGate && !publicConfig?.hasAdminPassword && gateInitPw.trim().length < 4) {
-                            setErr('请先设置至少 4 位管理员密码后再开启全站访问限制');
+                            setErr('请先设置至少 4 位管理员密码后再关闭普通用户使用权限');
                             return;
                           }
                           setTogglingGate(true);
@@ -297,18 +299,18 @@ export const AuthPlanModal: React.FC<AuthPlanModalProps> = ({
                             );
                             setGateInitPw('');
                           } catch (error: any) {
-                            setErr(error?.message || '切换门禁失败');
+                            setErr(error?.message || '切换权限失败');
                           } finally {
                             setTogglingGate(false);
                           }
                         }}
                         className={`h-8 px-3 rounded-lg border text-xs font-medium ${
-                          requireLoginGate
-                            ? 'bg-blue-600 border-blue-600 text-white'
-                            : 'wb-panel wb-border wb-ink'
+                          !requireLoginGate
+                            ? 'bg-emerald-600 border-emerald-600 text-white'
+                            : 'bg-amber-600 border-amber-600 text-white'
                         } disabled:opacity-50`}
                       >
-                        {togglingGate ? '切换中...' : requireLoginGate ? '已开启 · 点击关闭' : '点击开启全站拦截'}
+                        {togglingGate ? '切换中...' : !requireLoginGate ? '已打开 · 点击关闭' : '已关闭 · 点击打开'}
                       </button>
                     </div>
                   </div>
@@ -317,7 +319,7 @@ export const AuthPlanModal: React.FC<AuthPlanModalProps> = ({
                       type="password"
                       value={gateInitPw}
                       onChange={(e) => setGateInitPw(e.target.value)}
-                      placeholder="首次开启门禁：输入至少 4 位管理员密码"
+                      placeholder="无需后台变量：直接设置 >=4 位管理员密码"
                       className="w-full h-9 px-3 rounded-lg border wb-border wb-panel text-xs wb-ink focus:outline-none"
                     />
                   )}

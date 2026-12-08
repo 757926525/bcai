@@ -44,12 +44,23 @@ async function main() {
     });
   }
 
-  for (const cfg of ['_routes.json', 'wrangler.toml', 'edgeone.json', 'esa.jsonc', 'netlify.toml', 'schema.sql']) {
+  for (const cfg of ['_routes.json', 'wrangler.toml', 'edgeone.json', 'netlify.toml', 'schema.sql']) {
     const src = path.join(ROOT, cfg);
     if (fs.existsSync(src)) {
       fs.copyFileSync(src, path.join(OUT_DIR, cfg));
     }
   }
+
+  // Write upload-ready esa.jsonc inside dist-pages so direct upload works out of the box
+  const uploadEsaConfig = {
+    name: 'bcai-workbench',
+    entry: './_worker.js',
+    assets: {
+      directory: '.',
+      notFoundStrategy: 'singlePageApplication',
+    },
+  };
+  fs.writeFileSync(path.join(OUT_DIR, 'esa.jsonc'), JSON.stringify(uploadEsaConfig, null, 2) + '\n', 'utf-8');
 
   console.log(`✅ 已生成多平台 Pages 上传目录: ${OUT_DIR}`);
   console.log('   可直接上传 dist-pages/ 到 Cloudflare Pages / 腾讯云 EdgeOne Pages / 阿里云 ESA Pages');

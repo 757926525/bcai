@@ -1,159 +1,145 @@
 # BCAI AI 工作台 — 全平台部署与使用手册
 
-本文档提供 **仓库连接 (GitHub/GitLab/Gitee)**、**多数据库与多存储桶**、**连接器中心与对话存代码**、**外接 API 与全站门禁设置**、**免费模型接入**，以及 **Cloudflare Pages / 腾讯云 EdgeOne Pages / 阿里云 ESA Pages / Vercel / Netlify / Docker / Linux VPS** 的详细拉取与上传部署教程。
+本文档覆盖 **Cloudflare Pages / 腾讯云 EdgeOne Pages / 阿里云 ESA Pages / Vercel / Netlify / Fly.io / Docker / GitHub Actions 工作流 / Linux VPS** 的构建参数、关键环境变量、端口与容器规格要求，以及工作台五大模块最新操作指南。
 
 ---
 
-## 一、仓库直接可用部署文件清单
-
-仓库根目录已内置各云厂商标准配置文件与打包脚本，拉取部署自动识别，也可直接下载用于上传部署：
+## 一、仓库内置部署文件清单
 
 | 文件名 | 适用平台 | 用途说明 |
 | --- | --- | --- |
-| `wrangler.toml` | Cloudflare Pages / Workers | 声明 `AI`（Workers AI）、`DB`（D1）、`BUCKET`（R2）绑定与默认环境变量 |
-| `_routes.json` | Cloudflare Pages Functions | 路由转发规则（静态资源直出，`/api/*` 与 `/auth/callback` 走边缘函数） |
-| `edgeone.json` | **腾讯云 EdgeOne Pages** | 构建命令 `npm run build:pages`、输出目录 `dist-pages` 及接口重写规则 |
-| `esa.jsonc` | **阿里云 ESA Pages** | 构建命令 `npm run build:pages`、SPA 回退及 `/api/*` `_worker.js` 边缘函数映射 |
-| `netlify.toml` | Netlify | 构建命令 `npm run build`、发布目录 `dist` 与 SPA 重定向 |
-| `vercel.json` | Vercel | Serverless Function `/api/index.ts` 与前端静态输出路由 |
+| `esa.jsonc` | **阿里云 ESA Pages** | 官方规范 `entry` (`./functions/_worker-entry.ts`)、构建命令 `npm run build:pages`、静态目录 `dist-pages` 与 SPA 回退 |
+| `edgeone.json` | **腾讯云 EdgeOne Pages** | 安装命令 `npm install --no-audit --no-fund`、构建命令 `npm run build:pages`、输出目录 `dist-pages` |
+| `wrangler.toml` | Cloudflare Pages / Workers | 声明 `AI`（Workers AI）、`DB`（D1）、`BUCKET`（R2）绑定与兼容标志 |
+| `_routes.json` | Cloudflare Pages Functions | 路由转发规则（`/api/*` 与 `/auth/callback` 走边缘函数） |
+| `fly.toml` | **Fly.io** | 指定 `internal_port = 3000`、`PORT = '3000'`、健康检查 `/api/health` 与 `512mb` 稳定内存配置 |
+| `Dockerfile` / `.dockerignore` | **Docker / Fly.io / 云容器** | 多阶段构建（`npm install` + Vite + `esbuild server.ts`），无运行时 `tsx` 依赖，暴露 `3000` 端口 |
+| `.github/workflows/docker.yml` | **GitHub Actions** | 推送自动构建 Docker 镜像并发布至 GHCR (`ghcr.io/<owner>/<repo>`) |
+| `docker-compose.yml` | Docker Compose | 一键拉起 `3000` 端口容器并挂载 `.data/` 持久化卷 |
+| `netlify.toml` / `vercel.json` | Netlify / Vercel | 自动识别构建 `npm run build` 与路由转发 |
 | `schema.sql` | D1 / Turso / Neon / Supabase | `conversations`、`media_assets`、`admin_settings` 初始化建表 SQL |
-| `scripts/build-pages-bundle.mjs` | 上传部署打包脚本 | 运行 `npm run build:pages` 一键输出可上传目录 `dist-pages/`（含 `_worker.js` 与配置文件） |
-| `Dockerfile` / `docker-compose.yml` | Docker / 云服务器 | 多阶段容器镜像与 `.data/` 持久化卷配置 |
+| `scripts/build-pages-bundle.mjs` | Pages 上传打包脚本 | `npm run build:pages` 生成 `dist-pages/` 完整可上传包（含 `_worker.js` 与 `dist-pages/esa.jsonc`） |
 
 ---
 
-## 二、多平台部署指南
+## 二、多平台部署详情（含失败排查）
 
-### 1. Cloudflare Pages 部署（Git 拉取 & 上传部署）
+### 1. Fly.io & 通用 Docker 部署指南（重点）
 
-#### 方式 A：Git 拉取自动部署（推荐）
-1. 将代码推送到你的 GitHub / GitLab 仓库（可在工作台「仓库连接」一键推送）。
-2. 登录 Cloudflare Dashboard → **Workers & Pages** → **Create** → **Pages** → **Connect to Git**。
-3. 填写构建配置：
-   - **Framework preset**: `Vite`
-   - **Build command**: `npm run build`
-   - **Build output directory**: `dist`
-4. 在 **Settings → Functions → Bindings** 绑定原生资源（免费且无需 API Token）：
-   - **Workers AI**: 变量名填 `AI`
-   - **D1 Database**: 变量名填 `DB`（首次使用执行 `npx wrangler d1 execute bcai-db --remote --file=./schema.sql`）
-   - **R2 Bucket（可选）**: 变量名填 `BUCKET`
-5. 在 **Settings → Environment variables** 添加：`ACCESS_PASSWORD`、`GEMINI_API_KEY`、`APP_URL`（站点公网域名，用于 OAuth 回调）。
+#### 核心疑问解答：端口、环境变量与内存大小
+- **正确监听端口号**：**`3000`**（服务绑定在 `0.0.0.0:3000`）。
+  - **为什么此前 Fly.io 等平台部署成功却打不开网页？** Fly.io 等托管平台默认将流量转发至 `8080`，而本应用监听 `3000`。仓库现已提供 `fly.toml`，显式设定 `internal_port = 3000` 与 `PORT = '3000'`；如在其他 Docker 平台手动建应用，请务必将容器端口 / Target Port 设为 **`3000`**。
+- **是否需要 1GB 内存才能正常打开网页？**
+  - **结论：不需要强制 1GB 才能打开网页，但千万不能用 256MB。**
+  - Fly.io 默认微实例为 `256MB`，在运行 Node.js 服务端 + ZIP 压缩包或长上下文对话时极易触发 OOM（直接 502 / 进程被杀，表现为“构建成功却打不开网页”）。
+  - **最低稳定运行内存：`512MB`**（`fly.toml` 已设定 `memory = '512mb'`），足以正常打开网页、运行对话与绘图。
+  - **推荐内存：`1GB (1024MB)`** —— 如果你要在容器内部执行 `npm run build`、频繁打包大型项目 `.zip`，或同时有多名用户并发请求，使用 1GB 会非常充裕稳妥。
+- **Docker 部署必须配置的变量**：
+  - 镜像内部已预设 `PORT=3000` 与 `NODE_ENV=production`；**不配置任何第三方 API 密钥也能成功打开页面**（之后可直接在网页设置中添加模型与密码）。
+  - 强烈建议持久化挂载：`-v <宿主机目录>:/app/.data`，否则容器重启会丢失本地文件库与网页端修改的动态管理员密码。
+  - 常用可选变量：`ACCESS_PASSWORD`（固定后台管理员密码）、`APP_URL`（站点公网域名，OAuth 回调需要）、`GEMINI_API_KEY` 等模型密钥。
 
-#### 方式 B：上传部署（Direct Upload）
+#### Fly.io 部署命令
 ```bash
-npm ci
-npm run build:pages
-# 方式1：CLI 上传 dist-pages 目录
-npx wrangler pages deploy dist-pages --project-name=bcai
-# 方式2：在 Cloudflare Pages 控制台上传 dist-pages/ 或界面内下载的部署包
+# 1. 在仓库根目录执行（已包含 fly.toml）
+fly auth login
+fly launch --copy-config --no-deploy
+
+# 2. 确保内存至少 512MB（如需要 1GB 改为 1024）
+fly scale memory 512
+
+# 3. 可选：设置环境变量（不设也能直接启动）
+fly secrets set APP_URL="https://<your-app>.fly.dev"
+
+# 4. 构建并部署
+fly deploy
 ```
 
----
-
-### 2. 腾讯云 EdgeOne Pages 部署（Git 拉取 & 上传部署）
-
-仓库已提供 `edgeone.json`，支持以下两种部署方式：
-
-#### 方式 A：Git 拉取部署（Webify / EdgeOne Pages）
-1. 打开 **腾讯云控制台 → EdgeOne Pages** → 新建项目 → 选择「导入 Git 仓库」。
-2. EdgeOne 会自动读取仓库根目录 `edgeone.json`：
-   - **构建命令**: `npm run build:pages`
-   - **输出目录**: `dist-pages`
-   - **Node.js 版本**: 建议选择 `20.x` 或 `22.x`
-3. 在项目「环境变量」中配置：
-   - `APP_URL`: 你的 EdgeOne 站点域名（例如 `https://bcai.edgeone.app`）
-   - `ACCESS_PASSWORD`: 管理员密码
-   - `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` / `GROQ_API_KEY`
-   - 若使用远程数据库（如 Turso / Supabase / Neon / D1 HTTP），填入对应连接变量。
-4. 点击「立即部署」，后续每次推送代码将自动拉取重新构建。
-
-#### 方式 B：本地构建后上传部署（Upload）
+#### 标准 Docker 命令部署（VPS / 群晖 NAS / Cloud Run / Render）
 ```bash
-npm ci
-npm run build:pages
+git clone https://github.com/757926525/bcai.git
+cd bcai
+
+# 构建镜像
+docker build -t bcai:latest .
+
+# 启动容器（映射宿主机 3000 -> 容器 3000，持久化 .data 目录）
+docker run -d \
+  --name bcai \
+  -p 3000:3000 \
+  -e PORT=3000 \
+  -e NODE_ENV=production \
+  -v "$(pwd)/.data:/app/.data" \
+  --restart unless-stopped \
+  bcai:latest
 ```
-将生成的 `dist-pages/` 文件夹打包或直接上传至 EdgeOne Pages「直接上传部署」入口（或在工作台 **部署和使用 → 上传 Pages 部署** 中直接下载配置文件与压缩包上传）。
+查看运行状态：`docker logs -f bcai`，正常启动会输出 `Server listening on http://0.0.0.0:3000`。
+
+#### GitHub Actions Docker 工作流说明（`.github/workflows/docker.yml`）
+1. 仓库已自带 `.github/workflows/docker.yml`：每当推送代码到 `main` / `master` 分支或推送 `v*` 标签时，GitHub Actions 会自动使用 Buildx 编译容器镜像，并推送到 GitHub Container Registry（`ghcr.io/<你的用户名>/<仓库名>:latest`）。
+2. 你也可以在 GitHub 仓库的 **Actions → Build and Push Docker Image → Run workflow** 手动触发一次构建。
+3. 构建完成后，低配服务器无需自己耗时耗内存 `docker build`，直接拉取现成镜像运行即可：
+   ```bash
+   docker pull ghcr.io/<你的用户名>/bcai:latest
+   docker run -d --name bcai -p 3000:3000 -v bcai_data:/app/.data ghcr.io/<你的用户名>/bcai:latest
+   ```
 
 ---
 
-### 3. 阿里云 ESA Pages 部署（Git 拉取 & 上传部署）
+### 2. 阿里云 ESA Pages 拉取与上传部署（已修复拉取失败问题）
 
-仓库根目录已提供 `esa.jsonc`，支持 Git 拉取与上传部署：
+#### 此前拉取失败的原因与修复点
+1. **无 `package-lock.json` 导致 `npm ci` 报错**：仓库使用 `bun.lock`，所有构建脚本现统一使用 `npm install --no-audit --no-fund`。
+2. **`esa.jsonc` 字段规范问题**：移除了旧版中 ESA 不识别的 `"routes"` 字段，改用 ESA 官方标准字段：
+   - `"entry": "./functions/_worker-entry.ts"`
+   - `"installCommand": "npm install --no-audit --no-fund"`
+   - `"buildCommand": "npm run build:pages"`
+   - `"assets": { "directory": "./dist-pages", "notFoundStrategy": "singlePageApplication" }`
+3. **静态资源绑定名差异**：`functions/_worker-entry.ts` 已同时兼容 `env.Assets`（阿里云 ESA）与 `env.ASSETS`（Cloudflare）。
 
-#### 方式 A：Git 拉取部署（阿里云边缘安全加速 ESA Pages）
-1. 登录 **阿里云控制台 → 边缘安全加速 ESA → Pages** → 点击「创建项目」并绑定 GitHub / GitLab / Gitee 仓库。
-2. 构建配置（自动匹配 `esa.jsonc`）：
-   - **构建命令**: `npm run build:pages`
-   - **静态资源目录**: `dist-pages`
-   - **边缘函数入口**: `dist-pages/_worker.js`（已在 `esa.jsonc` 中将 `/api/*` 与 `/auth/callback*` 路由至 `/_worker.js`）
-3. 配置环境变量：`APP_URL`、`ACCESS_PASSWORD`、`GEMINI_API_KEY` 及外部数据库/存储桶变量（如阿里云 OSS 的 `S3_ENDPOINT=https://oss-cn-hangzhou.aliyuncs.com`、`S3_ADDRESSING_STYLE=virtual`）。
-
-#### 方式 B：上传 Pages 部署
-1. 执行 `npm run build:pages` 生成 `dist-pages/`（内含编译好的前端、`esa.jsonc` 与 `_worker.js`）。
-2. 在 ESA Pages 控制台选择「本地上传 / CLI 上传」，提交 `dist-pages/` 目录即可上线。
-3. 若使用阿里云函数计算 FC / 容器部署全栈 Node 版，可直接运行 `Dockerfile`。
+#### 拉取部署步骤
+1. 登录 **阿里云控制台 → 边缘安全加速 ESA → Pages → 创建项目 → 绑定 Git 仓库**。
+2. 构建参数会自动从 `esa.jsonc` 读取；如控制台需要手动确认，请保持以下一致：
+   - **安装命令**：`npm install --no-audit --no-fund`
+   - **构建命令**：`npm run build:pages`
+   - **静态资源目录**：`dist-pages`
+   - **边缘函数入口**：`./functions/_worker-entry.ts`
+3. 环境变量按需配置：`APP_URL`、`GEMINI_API_KEY`、外接数据库（Turso / Supabase / Neon）或阿里云 OSS（`S3_ENDPOINT=https://oss-cn-hangzhou.aliyuncs.com`、`S3_ADDRESSING_STYLE=virtual`）。
 
 ---
 
-### 4. Vercel / Netlify / Docker / Linux VPS 部署
+### 3. 腾讯云 EdgeOne Pages 拉取与上传部署
 
-- **Vercel**：导入仓库即可（根目录 `vercel.json` 与 `api/index.ts` 已就绪），或在本地执行 `vercel --prod`。
-- **Netlify**：导入仓库即可（根目录 `netlify.toml` 已配置 `npm run build` 与 `dist` 发布目录）。
-- **Docker Compose**：
+1. 登录 **腾讯云控制台 → EdgeOne Pages** → 导入 Git 仓库。
+2. `edgeone.json` 自动设置：
+   - **安装命令**：`npm install --no-audit --no-fund`
+   - **构建命令**：`npm run build:pages`
+   - **输出目录**：`dist-pages`
+   - **Node.js 版本**：推荐 `20.x` 或 `22.x`
+3. 上传部署方式：在本地执行 `npm install && npm run build:pages`，将生成的 `dist-pages/` 文件夹上传即可（或在工作台「部署和使用 → 上传 Pages 部署」直接下载成品压缩包）。
+
+---
+
+### 4. Cloudflare Pages / Vercel / Netlify 部署
+
+- **Cloudflare Pages（Git 拉取）**：Framework 选 `Vite`，Build command 填 `npm run build`，Output directory 填 `dist`；绑定原生 `AI`（Workers AI）、`DB`（D1）与 `BUCKET`（R2）。
+- **Cloudflare Pages（Direct Upload）**：执行 `npm install && npm run build:pages && npx wrangler pages deploy dist-pages --project-name=bcai`。
+- **Vercel / Netlify**：直接导入仓库即可自动读取 `vercel.json` 与 `netlify.toml`。
+- **Linux VPS 原生运行**：
   ```bash
-  cp .env.example .env
-  docker compose up -d --build
+  npm install && npm run build
+  PORT=3000 NODE_ENV=production node server.ts
   ```
-- **Linux VPS (Node.js 22+)**：
-  ```bash
-  npm ci && npm run build
-  NODE_ENV=production node server.ts
-  ```
-  Nginx 反向代理流式对话时请务必添加：`proxy_buffering off;` 与 `proxy_cache off;`。
+  Nginx 反向代理请加上 `proxy_buffering off;` 与 `proxy_cache off;` 以免缓冲流式 SSE 输出。
 
 ---
 
-## 三、五大核心模块详细使用说明
+## 三、最新功能使用要点
 
-### 1. 仓库连接 GITHUB（含 GitLab / Gitee OAuth 与站点 ID）
-- **分区一：连接仓库站点（OAuth 授权与仓库站点 ID）**
-  - 支持 GitHub、GitLab（含私有部署实例 URL）与 Gitee 码云三平台 OAuth 弹窗授权。
-  - **仓库站点 ID 部署与使用说明**：
-    1. **OAuth 应用站点 ID（Client ID / App ID）**：前往 GitHub Developer Settings（OAuth Apps）、GitLab Applications 或 Gitee 第三方应用创建应用，将授权回调地址设为 `https://<你的域名>/auth/callback`。
-    2. **云平台站点 / 项目 ID（Site ID）**：若你同时接入了 Cloudflare Pages / Netlify / EdgeOne / ESA 等部署平台，可在「仓库站点 ID」字段记录该部署站点 ID，方便跨平台识别当前工作台绑定的仓库与部署站点。
-    3. 填入 Client ID 与 Client Secret 点击「保存站点 OAuth 配置」后，即可直接点击「OAuth 授权登录」完成账号绑定（无需重启服务）。
-- **分区二：保存目标仓库地址和 Token 实现直连**
-  - 当暂不配置 OAuth 应用时，可直接在下方分隔区填写目标仓库地址（如 `https://github.com/757926525/bcai`）和平台 Personal Access Token（PAT），保存后立即载入仓库文件树与分支，支持在线编辑提交及一键推送整库源码。
-
-### 2. 数据库与文件 (D1) — 多数据库 & 多存储桶
-- **支持 5 类远程数据库**（未绑定时自动回退本地 `.data/bcai-db.json`）：
-  1. **Cloudflare D1**：Pages 原生 `env.DB` 或填写 `Account ID + Database UUID + API Token` 自动建表。
-  2. **Turso (libSQL)**：填写 `libsql://` 或 `https://` URL 与 Auth Token，自动建表。
-  3. **Supabase (Postgres REST)**：填写 Project URL 与 `service_role` / `anon` Key（需先在 Supabase SQL Editor 运行 `schema.sql`）。
-  4. **Neon (Serverless Postgres)**：填写 PostgreSQL 连接串，通过 HTTPS `/sql` 接口自动建表。
-  5. **Upstash Redis REST**：填写 REST URL 与 REST Token，支持极速 KV 持久化。
-- **支持 6 类 S3 兼容对象存储桶**：
-  - **Cloudflare R2**（Path Style，`region=auto`）
-  - **阿里云 OSS**（Virtual-Hosted Style，如 `https://oss-cn-hangzhou.aliyuncs.com`）
-  - **腾讯云 COS**（Virtual-Hosted Style，如 `https://cos.ap-guangzhou.myqcloud.com`）
-  - **AWS S3 / MinIO / Backblaze B2 / 七牛云 Kodo S3**
-- 左侧边栏「新建会话」上方实时显示 **数据库 · 存储桶 · 同步历史** 三个真实状态灯，点击即可快速配置与双向同步。
-
-### 3. 连接器中心（与对话存代码联动）
-- 支持接入 **主流网盘**（Alist / 阿里云盘聚合、WebDAV 坚果云/Nextcloud/123云盘、Microsoft OneDrive、Google Drive）、**邮箱服务**（Resend、SMTP Webhook）、**部署平台**（Cloudflare、Vercel、Netlify）及自定义 Webhook。
-- **在对话中直接存入代码到连接器**：
-  1. 方式一（按钮一键存入）：AI 回复中的每个代码块右上角均提供 **「存入连接器」** 按钮，点击可选择已接入的网盘/邮箱/Webhook 并自定义文件名与目录路径。
-  2. 方式二（对话指令触发）：在已有代码生成的对话中，直接发送 `/save`、`/存入连接器` 或「把刚才的代码存入连接器/网盘」，工作台会自动提取最近生成的代码并写入你默认或指定的连接器，随后在对话中返回写入路径确认消息。
-
-### 4. 外接 API 与系统设置（含全站管理员登录门禁）
-- **全站访问限制开关（管理员登录拦截）**：
-  - 在「外接 API 与系统设置 → 管理员安全设置」中开启后，未登录管理员的访客将被全屏登录界面拦截，无法使用 AI 对话、编程与绘图功能，且后端 `/api/chat`、`/api/image`、`/api/providers/probe` 同步强制校验管理员会话。
-  - 关闭时恢复默认开放模式：普通访客可免登录使用前端 AI 能力，仅管理区需要登录。
-- **外接模型端点**：支持环境变量注入或前端新增 OpenAI 兼容 / DeepSeek / Groq / OpenRouter / Gemini / Workers AI 端点，并支持客户端 CORS SSE 直连或后端代理流式。
-
-### 5. 免费模型与接入指南
-- **Cloudflare Workers AI**：绑定 `env.AI` 或 `CF_ACCOUNT_ID + CF_API_TOKEN` 享每日 **10,000 Neurons** 免费额度（Llama 4 Scout、Llama 3.3 70B、Qwen2.5 Coder 32B、DeepSeek R1 32B、FLUX.1 Schnell 绘图）。
-- **Google Gemini**：免费层支持最高 1M 上下文（`gemini-3.1-flash-lite`、`gemini-2.5-flash` 等），配置 `GEMINI_API_KEY`。
-- **Groq Cloud**：极速推理，免费层最高 14,400 请求/天，支持直连流式。
-- **OpenRouter (`:free` 模型)**：包含大量 `:free` 零费率开源大模型。
-- **DeepSeek / GitHub Models / Cerebras / 硅基流动**：均支持在「设置 → 新增外接 API」中配置端点与模型 ID 后即时探测状态灯并加入模型选区。
+1. **普通用户免登录权限开关（无需后台变量）**
+   - 无需在服务器配置 `ACCESS_PASSWORD`：首次点击右上角「管理员」即可直接输入密码设定管理员身份，并在「设置 / 管理员面板」随时开启或关闭 **「普通用户免登录使用权限」**。
+2. **「对话信息」折叠与「复制对话」**
+   - 页眉右上角的 **「对话信息」** 按键可展开或收拢对话框上方信息区（手机端默认收拢让出视野）；点击 **「复制对话」** 可一键复制当前完整会话。
+3. **「一键推送」& 对话直接生部署包/推仓库/存网盘/发邮件**
+   - 输入框「上传文件」按键左侧新增 **「一键推送」** 按钮；无需发对话即可直推仓库、保存全项目至网盘连接器、发送项目邮件或生成完整部署压缩包。
+   - 也可直接在对话中发送 `/deploy`、`/push`、`/save`、`/email <收件人>` 触发对应操作。

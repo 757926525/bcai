@@ -1,12 +1,10 @@
 {
   "name": "bcai-workbench",
+  "entry": "./functions/_worker-entry.ts",
+  "installCommand": "npm install --no-audit --no-fund",
   "buildCommand": "npm run build:pages",
   "assets": {
     "directory": "./dist-pages",
     "notFoundStrategy": "singlePageApplication"
-  },
-  "routes": [
-    { "src": "/api/.*", "dest": "/_worker.js" },
-    { "src": "/auth/callback.*", "dest": "/_worker.js" }
-  ]
+  }
 }

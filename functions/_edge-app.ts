@@ -618,8 +618,8 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
       requireLoginGate: enabled,
       hasAdminPassword: Boolean(env.ACCESS_PASSWORD || updatedHash),
       message: enabled
-        ? '已开启全站访问限制：未登录管理员将看到登录拦截界面'
-        : '已关闭全站访问限制：普通访客可直接进入工作台',
+        ? '已关闭普通用户免登录权限：仅管理员登录后可使用'
+        : '已开启普通用户免登录权限：普通用户可免登录使用编程与绘图',
     });
   }
 
@@ -2060,7 +2060,7 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
     const idx = items.findIndex((x) => x.id === next.id);
     if (idx >= 0) items[idx] = next;
     else items.unshift(next);
-    if (env.DB) await setD1Setting(env, 'connectors_list', JSON.stringify(items));
+    await setD1Setting(env, 'connectors_list', JSON.stringify(items));
     return jsonRes({ ok: true, item: next });
   }
 
@@ -2068,20 +2068,30 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
     const id = decodeURIComponent(pathname.slice('/api/connectors/'.length));
     const raw = await getD1Setting(env, 'connectors_list');
     const items: any[] = raw ? JSON.parse(raw) : [];
-    if (env.DB) await setD1Setting(env, 'connectors_list', JSON.stringify(items.filter((x) => x.id !== id)));
+    await setD1Setting(env, 'connectors_list', JSON.stringify(items.filter((x) => x.id !== id)));
     return jsonRes({ ok: true });
   }
 
   if (pathname === '/api/connectors/probe' && method === 'POST') {
-    const { endpoint = '', secretToken = '' } = (await request.json().catch(() => ({}))) as any;
-    if (!endpoint) return jsonRes({ status: 'unconfigured', message: '请填写端点 URL' });
+    const { presetKey = '', endpoint = '', usernameOrId = '', secretToken = '' } = (await request.json().catch(() => ({}))) as any;
     const start = Date.now();
     try {
+      if (!endpoint && !secretToken) return jsonRes({ status: 'unconfigured', message: '未填写端点或认证令牌' });
+      if (presetKey === 'resend') {
+        const r = await fetch('https://api.resend.com/domains', { headers: { authorization: `Bearer ${secretToken}` } });
+        return jsonRes({ status: r.ok ? 'connected' : 'error', latencyMs: Date.now() - start, message: r.ok ? 'Resend 邮件 API 连通正常' : `Resend HTTP ${r.status}` });
+      }
+      if (!endpoint) return jsonRes({ status: 'unconfigured', message: '请填写端点 URL' });
       assertSafeExternalUrl(endpoint);
       const headers: Record<string, string> = {};
-      if (secretToken) headers.authorization = `Bearer ${secretToken}`;
-      const r = await fetch(endpoint, { headers });
-      return jsonRes({ status: r.ok ? 'connected' : 'error', latencyMs: Date.now() - start, message: `HTTP ${r.status}` });
+      if (usernameOrId && secretToken && presetKey === 'webdav') {
+        headers.authorization = `Basic ${btoa(`${usernameOrId}:${secretToken}`)}`;
+      } else if (secretToken) {
+        headers.authorization = `Bearer ${secretToken}`;
+      }
+      const target = presetKey === 'alist' ? `${String(endpoint).replace(/\/+$/, '')}/api/public/settings` : endpoint;
+      const r = await fetch(target, { method: presetKey === 'webdav' ? 'OPTIONS' : 'GET', headers });
+      return jsonRes({ status: r.ok || r.status === 207 || r.status === 204 ? 'connected' : 'error', latencyMs: Date.now() - start, message: `HTTP ${r.status}` });
     } catch (e: any) {
       return jsonRes({ status: 'error', latencyMs: Date.now() - start, message: e?.message || '探测失败' });
     }
@@ -2092,53 +2102,222 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
       connectorId: string;
       filename?: string;
       targetDir?: string;
-      code: string;
+      code?: string;
       lang?: string;
+      files?: Array<{ path: string; code: string; lang?: string }>;
+      zipBase64?: string;
+      zipFilename?: string;
+      recipientEmail?: string;
+      subject?: string;
       conversationTitle?: string;
       connector?: Record<string, any>;
     };
-    if (!body.connectorId || !body.code) {
-      return jsonRes({ error: '缺少 connectorId 或代码内容' }, 400);
+
+    const sanitizeRelPath = (rawPath: string): string => {
+      const segs = String(rawPath || '')
+        .replace(/\\/g, '/')
+        .split('/')
+        .map((s) => s.replace(/[:*?"<>|]/g, '_').trim())
+        .filter((s) => s && s !== '.' && s !== '..');
+      return segs.join('/') || `file-${Date.now()}.txt`;
+    };
+
+    const normalizedFiles =
+      Array.isArray(body.files) && body.files.length > 0
+        ? body.files
+            .filter((f) => f && typeof f.code === 'string')
+            .slice(0, 60)
+            .map((f) => ({ path: sanitizeRelPath(f.path), code: f.code, lang: f.lang || 'text' }))
+        : body.code
+        ? [{ path: sanitizeRelPath(body.filename || `bcai-snippet-${Date.now()}.txt`), code: body.code, lang: body.lang || 'text' }]
+        : [];
+
+    if (!body.connectorId || (normalizedFiles.length === 0 && !body.zipBase64)) {
+      return jsonRes({ error: '缺少 connectorId 或项目代码/压缩包内容' }, 400);
     }
+
     const raw = await getD1Setting(env, 'connectors_list');
     const items: any[] = raw ? JSON.parse(raw) : [];
     const conn = items.find((c) => c.id === body.connectorId) || body.connector;
     if (!conn) return jsonRes({ error: '未找到对应的已连接连接器' }, 404);
 
-    const cleanFile = (body.filename || `bcai-snippet-${Date.now()}.txt`).replace(/[/\\:*?"<>|]/g, '_').replace(/^\.+/, '');
+    const cleanFile = normalizedFiles[0]?.path.split('/').pop() || (body.filename || `bcai-snippet-${Date.now()}.txt`).replace(/[/\\:*?"<>|]/g, '_');
     const baseDir = String(body.targetDir || conn.extraConfig || 'bcai-code')
       .split('/')
       .map((s) => s.trim())
       .filter((s) => s && s !== '.' && s !== '..')
       .join('/');
-    const relPath = baseDir ? `${baseDir}/${cleanFile}` : cleanFile;
+    const joinRel = (p: string) => (baseDir ? `${baseDir}/${p}` : p);
+    const firstRelPath = joinRel(normalizedFiles[0]?.path || cleanFile);
+    const safeZipName = sanitizeRelPath(body.zipFilename || `bcai-project-${Date.now().toString().slice(-6)}.zip`).split('/').pop() || 'bcai-project.zip';
+    const base64ToBytes = (b64: string): Uint8Array => {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    };
+    const utf8ToBase64 = (str: string): string => {
+      const bytes = new TextEncoder().encode(str);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin);
+    };
 
     try {
       if (conn.presetKey === 'webdav') {
         assertSafeExternalUrl(conn.endpoint);
-        const putUrl = `${String(conn.endpoint).replace(/\/+$/, '')}/${relPath.split('/').map(encodeURIComponent).join('/')}`;
-        const headers: Record<string, string> = { 'content-type': 'text/plain; charset=utf-8' };
+        const baseUrl = String(conn.endpoint).replace(/\/+$/, '');
+        const authHeaders: Record<string, string> = {};
         if (conn.usernameOrId && conn.secretToken) {
-          headers.authorization = `Basic ${btoa(`${conn.usernameOrId}:${conn.secretToken}`)}`;
+          authHeaders.authorization = `Basic ${btoa(`${conn.usernameOrId}:${conn.secretToken}`)}`;
         } else if (conn.secretToken) {
-          headers.authorization = `Bearer ${conn.secretToken}`;
+          authHeaders.authorization = `Bearer ${conn.secretToken}`;
         }
-        const r = await fetch(putUrl, { method: 'PUT', headers, body: body.code });
-        if (!r.ok && r.status !== 201 && r.status !== 204) throw new Error(`WebDAV HTTP ${r.status}`);
-        return jsonRes({ ok: true, connectorName: conn.name, targetPath: relPath, message: `已写入 WebDAV：/${relPath}` });
+        const ensuredDirs = new Set<string>();
+        const ensureParent = async (rel: string) => {
+          const parts = rel.split('/');
+          parts.pop();
+          let acc = '';
+          for (const part of parts) {
+            acc = acc ? `${acc}/${part}` : part;
+            if (ensuredDirs.has(acc)) continue;
+            ensuredDirs.add(acc);
+            await fetch(`${baseUrl}/${acc.split('/').map(encodeURIComponent).join('/')}/`, {
+              method: 'MKCOL',
+              headers: authHeaders,
+            }).catch(() => undefined);
+          }
+        };
+        const uploaded: string[] = [];
+        for (const f of normalizedFiles) {
+          const rel = joinRel(f.path);
+          await ensureParent(rel);
+          const putUrl = `${baseUrl}/${rel.split('/').map(encodeURIComponent).join('/')}`;
+          const r = await fetch(putUrl, {
+            method: 'PUT',
+            headers: { ...authHeaders, 'content-type': 'text/plain; charset=utf-8' },
+            body: f.code,
+          });
+          if (!r.ok && r.status !== 201 && r.status !== 204) throw new Error(`WebDAV HTTP ${r.status}`);
+          uploaded.push(`/${rel}`);
+        }
+        if (body.zipBase64) {
+          const zipRel = joinRel(safeZipName);
+          await ensureParent(zipRel);
+          const putUrl = `${baseUrl}/${zipRel.split('/').map(encodeURIComponent).join('/')}`;
+          const zipBytes = base64ToBytes(body.zipBase64);
+          const r = await fetch(putUrl, {
+            method: 'PUT',
+            headers: { ...authHeaders, 'content-type': 'application/zip' },
+            body: zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength) as ArrayBuffer,
+          });
+          if (!r.ok && r.status !== 201 && r.status !== 204) throw new Error(`WebDAV ZIP HTTP ${r.status}`);
+          uploaded.push(`/${zipRel}`);
+        }
+        return jsonRes({
+          ok: true,
+          connectorName: conn.name,
+          targetPath: uploaded[0] || `/${firstRelPath}`,
+          uploadedPaths: uploaded,
+          message: uploaded.length > 1 ? `已将 ${uploaded.length} 项写入 WebDAV：/${baseDir}` : `已写入 WebDAV：${uploaded[0]}`,
+        });
       }
+
       if (conn.presetKey === 'alist') {
         assertSafeExternalUrl(conn.endpoint);
         const putUrl = `${String(conn.endpoint).replace(/\/+$/, '')}/api/fs/put`;
-        const headers: Record<string, string> = {
-          'content-type': 'text/plain; charset=utf-8',
-          'file-path': encodeURIComponent(`/${relPath}`),
-        };
-        if (conn.secretToken) headers.authorization = conn.secretToken;
-        const r = await fetch(putUrl, { method: 'PUT', headers, body: body.code });
-        if (!r.ok) throw new Error(`Alist HTTP ${r.status}`);
-        return jsonRes({ ok: true, connectorName: conn.name, targetPath: `/${relPath}`, message: `已存入 Alist 网盘：/${relPath}` });
+        const uploaded: string[] = [];
+        for (const f of normalizedFiles) {
+          const rel = joinRel(f.path);
+          const headers: Record<string, string> = {
+            'content-type': 'text/plain; charset=utf-8',
+            'file-path': encodeURIComponent(`/${rel}`),
+          };
+          if (conn.secretToken) headers.authorization = conn.secretToken;
+          const r = await fetch(putUrl, { method: 'PUT', headers, body: f.code });
+          if (!r.ok) throw new Error(`Alist HTTP ${r.status}`);
+          uploaded.push(`/${rel}`);
+        }
+        if (body.zipBase64) {
+          const zipRel = joinRel(safeZipName);
+          const headers: Record<string, string> = {
+            'content-type': 'application/zip',
+            'file-path': encodeURIComponent(`/${zipRel}`),
+          };
+          if (conn.secretToken) headers.authorization = conn.secretToken;
+          const zipBytes = base64ToBytes(body.zipBase64);
+          const r = await fetch(putUrl, {
+            method: 'PUT',
+            headers,
+            body: zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength) as ArrayBuffer,
+          });
+          if (!r.ok) throw new Error(`Alist ZIP HTTP ${r.status}`);
+          uploaded.push(`/${zipRel}`);
+        }
+        return jsonRes({
+          ok: true,
+          connectorName: conn.name,
+          targetPath: uploaded[0] || `/${firstRelPath}`,
+          uploadedPaths: uploaded,
+          message: uploaded.length > 1 ? `已将 ${uploaded.length} 项存入 Alist 网盘：/${baseDir}` : `已存入 Alist 网盘：${uploaded[0]}`,
+        });
       }
+
+      if (conn.presetKey === 'onedrive') {
+        if (!conn.secretToken) throw new Error('OneDrive 连接器缺少 OAuth Token');
+        const uploaded: string[] = [];
+        for (const f of normalizedFiles) {
+          const rel = joinRel(f.path);
+          const putUrl = `https://graph.microsoft.com/v1.0/me/drive/root:/${rel.split('/').map(encodeURIComponent).join('/')}:/content`;
+          const r = await fetch(putUrl, {
+            method: 'PUT',
+            headers: { authorization: `Bearer ${conn.secretToken}`, 'content-type': 'text/plain; charset=utf-8' },
+            body: f.code,
+          });
+          if (!r.ok) throw new Error(`OneDrive HTTP ${r.status}`);
+          uploaded.push(`/${rel}`);
+        }
+        return jsonRes({
+          ok: true,
+          connectorName: conn.name,
+          targetPath: uploaded[0] || `/${firstRelPath}`,
+          uploadedPaths: uploaded,
+          message: uploaded.length > 1 ? `已将 ${uploaded.length} 项存入 OneDrive：/${baseDir}` : `已存入 OneDrive：${uploaded[0]}`,
+        });
+      }
+
+      if (conn.presetKey === 'resend') {
+        const toAddr = (body.recipientEmail || conn.extraConfig || conn.usernameOrId || '').trim();
+        if (!conn.usernameOrId || !conn.secretToken || !toAddr) {
+          throw new Error('Resend 邮件连接器需配置发件人邮箱、API Key 及收件邮箱');
+        }
+        const attachments = body.zipBase64
+          ? [{ filename: safeZipName, content: body.zipBase64 }]
+          : normalizedFiles.slice(0, 10).map((f) => ({ filename: f.path.replace(/\//g, '__'), content: utf8ToBase64(f.code) }));
+        const fileListText = normalizedFiles.map((f, i) => `${i + 1}. ${f.path} (${f.code.split('\n').length} 行)`).join('\n');
+        const mailSubject =
+          (body.subject || '').trim() ||
+          (normalizedFiles.length > 1
+            ? `[BCAI 项目归档] ${body.conversationTitle || safeZipName} (${normalizedFiles.length} 个文件)`
+            : `[BCAI 代码归档] ${cleanFile}`);
+        const textBody =
+          normalizedFiles.length === 1 && !body.zipBase64
+            ? `会话：${body.conversationTitle || 'BCAI 工作台'}\n文件：${normalizedFiles[0].path}\n\n${normalizedFiles[0].code}`
+            : `会话：${body.conversationTitle || 'BCAI 工作台'}\n共包含 ${normalizedFiles.length} 个代码文件：\n\n${fileListText}`;
+        const r = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${conn.secretToken}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ from: conn.usernameOrId, to: [toAddr], subject: mailSubject, text: textBody, attachments }),
+        });
+        if (!r.ok) throw new Error(`Resend HTTP ${r.status}`);
+        return jsonRes({
+          ok: true,
+          connectorName: conn.name,
+          targetPath: toAddr,
+          message: `已通过 Resend 发送邮件至 ${toAddr}（含 ${body.zipBase64 ? safeZipName : `${normalizedFiles.length} 个文件`}）`,
+        });
+      }
+
       assertSafeExternalUrl(conn.endpoint);
       const headers: Record<string, string> = { 'content-type': 'application/json' };
       if (conn.secretToken) headers.authorization = `Bearer ${conn.secretToken}`;
@@ -2146,17 +2325,26 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
         method: 'POST',
         headers,
         body: JSON.stringify({
-          event: 'bcai.save_code',
+          event: normalizedFiles.length > 1 || body.zipBase64 ? 'bcai.save_project' : 'bcai.save_code',
           filename: cleanFile,
-          path: relPath,
+          path: firstRelPath,
+          targetDir: baseDir,
           lang: body.lang || 'text',
-          code: body.code,
+          code: normalizedFiles[0]?.code || body.code || '',
+          filesCount: normalizedFiles.length,
+          files: normalizedFiles,
+          ...(body.zipBase64 ? { zipFilename: safeZipName, zipBase64: body.zipBase64 } : {}),
           conversationTitle: body.conversationTitle || '',
           savedAt: new Date().toISOString(),
         }),
       });
       if (!r.ok) throw new Error(`连接器返回 HTTP ${r.status}`);
-      return jsonRes({ ok: true, connectorName: conn.name, targetPath: relPath, message: `已推送代码到连接器「${conn.name}」` });
+      return jsonRes({
+        ok: true,
+        connectorName: conn.name,
+        targetPath: firstRelPath,
+        message: normalizedFiles.length > 1 ? `已将 ${normalizedFiles.length} 个项目文件推送到连接器「${conn.name}」` : `已推送代码到连接器「${conn.name}」`,
+      });
     } catch (e: any) {
       return jsonRes({ error: e?.message || '存入连接器失败' }, 400);
     }
