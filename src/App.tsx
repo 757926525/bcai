@@ -445,8 +445,6 @@ export default function App() {
     saveLocalJson(LS_CODING_FEATURES, codingFeatures);
   }, [codingFeatures]);
 
-  const allowNonAdminCode = publicConfig?.allowNonAdminCode ?? true;
-
   // Debounce localStorage writes while streaming at high token throughput; flush immediately when idle
   useEffect(() => {
     if (!isStreaming) {
@@ -611,32 +609,48 @@ export default function App() {
     }
   }, [isAdmin, mode, refreshConnectors]);
 
-  // Probe single provider
-  const handleProbeProvider = useCallback(async (provider: ExternalProvider) => {
-    setProviderStatuses((prev) => ({
-      ...prev,
-      [provider.id]: { status: 'checking', message: '正在探测连接...' },
-    }));
-    const result = await probeProviderConnection(provider);
-    setProviderStatuses((prev) => ({
-      ...prev,
-      [provider.id]: result,
-    }));
-  }, []);
+  // Probe single provider (admin only)
+  const handleProbeProvider = useCallback(
+    async (provider: ExternalProvider) => {
+      if (!isAdmin) {
+        showToast('当前为游客只读模式，仅管理员登录后可探测连接');
+        setAuthModalOpen(true);
+        return;
+      }
+      setProviderStatuses((prev) => ({
+        ...prev,
+        [provider.id]: { status: 'checking', message: '正在探测连接...' },
+      }));
+      const result = await probeProviderConnection(provider);
+      setProviderStatuses((prev) => ({
+        ...prev,
+        [provider.id]: result,
+      }));
+    },
+    [isAdmin, showToast]
+  );
 
-  // Probe all providers honestly
+  // Probe all providers honestly (admin only)
   const handleProbeAll = useCallback(async () => {
+    if (!isAdmin) {
+      showToast('当前为游客只读模式，仅管理员登录后可探测模型状态');
+      setAuthModalOpen(true);
+      return;
+    }
     setProbingAll(true);
     try {
-      await Promise.all(providers.map((p) => handleProbeProvider(p)));
+      await Promise.all(providersRef.current.map((p) => handleProbeProvider(p)));
     } finally {
       setProbingAll(false);
     }
-  }, [providers, handleProbeProvider]);
+  }, [isAdmin, handleProbeProvider, showToast]);
 
   useEffect(() => {
-    handleProbeAll();
-  }, []);
+    if (isAdmin) {
+      void handleProbeAll();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAdmin]);
 
   // Listen for Multi-Git OAuth popup postMessage
   useEffect(() => {
@@ -758,6 +772,11 @@ export default function App() {
   };
 
   const handleNewConversation = (targetMode: 'chat' | 'code' = mode === 'code' ? 'code' : 'chat') => {
+    if (!isAdmin) {
+      showToast('当前为游客只读模式，仅管理员登录后可新建对话');
+      setAuthModalOpen(true);
+      return;
+    }
     if (isStreaming) return;
     if (mode !== 'code' && mode !== 'chat') setMode(targetMode);
     const created = createInitialConversation(
@@ -772,6 +791,11 @@ export default function App() {
   };
 
   const handleDeleteConversation = (id: string) => {
+    if (!isAdmin) {
+      showToast('当前为游客只读模式，仅管理员登录后可删除对话');
+      setAuthModalOpen(true);
+      return;
+    }
     if (isStreaming) return;
     setConversations((prev) => {
       const filtered = prev.filter((c) => c.id !== id);
@@ -793,6 +817,11 @@ export default function App() {
   };
 
   const handleTogglePauseSession = () => {
+    if (!isAdmin) {
+      showToast('当前为游客只读模式，仅管理员登录后可操作');
+      setAuthModalOpen(true);
+      return;
+    }
     if (!activeConv) return;
     if (isStreaming) {
       abortRef.current?.abort();
@@ -812,6 +841,11 @@ export default function App() {
   };
 
   const handleSelectModelForConv = (convId: string, modelId: string, providerId: string) => {
+    if (!isAdmin) {
+      showToast('当前为游客只读模式，仅管理员登录后可切换模型');
+      setAuthModalOpen(true);
+      return;
+    }
     setConversations((prev) =>
       prev.map((c) =>
         c.id === convId
@@ -1263,8 +1297,8 @@ export default function App() {
     sendOptions?: { skipPlanAsk?: boolean }
   ) => {
     if (!activeConv || isStreaming) return;
-    if (activeConv.mode === 'code' && !allowNonAdminCode && !isAdmin) {
-      showToast('管理员已关闭非管理员编程功能，请先登录管理员账号');
+    if (!isAdmin) {
+      showToast('当前为游客只读模式，仅管理员登录后可操作');
       setAuthModalOpen(true);
       return;
     }
@@ -1330,6 +1364,11 @@ export default function App() {
   };
 
   const handleConfirmPlanAndWrite = (planContent: string, skipPlan = false) => {
+    if (!isAdmin) {
+      showToast('当前为游客只读模式，仅管理员登录后可操作');
+      setAuthModalOpen(true);
+      return;
+    }
     if (!activeConv || isStreaming) return;
     const prompt = skipPlan
       ? '请跳过计划确认，直接按原始需求编写完整可运行的项目全部源码（每个文件使用 ```lang path 格式且不得省略）。'
@@ -1341,6 +1380,11 @@ export default function App() {
     overrideConvId?: string,
     overrideModel?: { modelId: string; providerId: string }
   ) => {
+    if (!isAdmin) {
+      showToast('当前为游客只读模式，仅管理员登录后可操作');
+      setAuthModalOpen(true);
+      return;
+    }
     const targetConv = overrideConvId
       ? conversationsRef.current.find((c) => c.id === overrideConvId)
       : activeConv;
@@ -1406,6 +1450,11 @@ export default function App() {
     overrideMsgId?: string,
     overrideModel?: { modelId: string; providerId: string }
   ) => {
+    if (!isAdmin) {
+      showToast('当前为游客只读模式，仅管理员登录后可续写');
+      setAuthModalOpen(true);
+      return;
+    }
     const targetConv = overrideConvId
       ? conversationsRef.current.find((c) => c.id === overrideConvId)
       : activeConv;
@@ -1693,64 +1742,39 @@ export default function App() {
     return hydrated.filter((c): c is GeneratedImageCard => Boolean(c));
   };
 
-  const handleToggleNonAdminCode = async (enabled: boolean) => {
-    const res = await fetch('/api/auth/non-admin-code', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ enabled }),
-    });
-    const data = (await res.json()) as {
-      ok?: boolean;
-      allowNonAdminCode?: boolean;
-      message?: string;
-      error?: string;
-    };
-    if (!res.ok) {
-      showToast(data.error || '切换非管理员编程开关失败');
-      throw new Error(data.error || '切换非管理员编程开关失败');
-    }
-    setPublicConfig((prev) =>
-      prev ? { ...prev, allowNonAdminCode: Boolean(data.allowNonAdminCode) } : prev
-    );
-    showToast(data.message || (enabled ? '已开启非管理员编程功能' : '已关闭非管理员编程功能'));
-  };
-
-  // Login Gate & Connector Code Save Handlers
-  const handleToggleLoginGate = async (enabled: boolean, initialPassword?: string) => {
-    const res = await fetch('/api/auth/login-gate', {
+  // Guest Mode & Connector Code Save Handlers
+  const handleToggleGuestMode = async (enabled: boolean, initialPassword?: string) => {
+    const res = await fetch('/api/auth/guest-mode', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ enabled, initialPassword }),
     });
     const data = (await res.json()) as {
       ok?: boolean;
-      requireLoginGate?: boolean;
+      guestMode?: boolean;
       hasAdminPassword?: boolean;
       message?: string;
       error?: string;
     };
     if (!res.ok) {
-      showToast(data.error || '切换全站登录门禁失败');
-      throw new Error(data.error || '切换全站登录门禁失败');
+      showToast(data.error || '切换游客模式开关失败');
+      throw new Error(data.error || '切换游客模式开关失败');
     }
     setPublicConfig((prev) =>
       prev
         ? {
             ...prev,
-            requireLoginGate: Boolean(data.requireLoginGate),
+            guestMode: Boolean(data.guestMode),
             hasAdminPassword: data.hasAdminPassword ?? prev.hasAdminPassword,
           }
         : prev
     );
-    showToast(data.message || (enabled ? '已开启全站访问限制' : '已关闭全站访问限制'));
-  };
-
-  const handleLockGateNow = async () => {
-    await fetch('/api/auth/admin-logout', { method: 'POST' });
-    syncAdminToken('');
-    setIsAdmin(false);
-    showToast('已退出管理员会话，全站访问门禁已生效锁屏');
-    await loadConfigAndAuth('');
+    showToast(
+      data.message ||
+        (enabled
+          ? '已开启游客模式：非管理员免登录仅可查看主界面与操作界面，不可操作'
+          : '已关闭游客模式：未登录访客将被全屏管理员登录界面阻挡')
+    );
   };
 
   const handleGateLogin = async (e: React.FormEvent) => {
@@ -1831,6 +1855,11 @@ export default function App() {
   };
 
   const handleCopyConversation = () => {
+    if (!isAdmin) {
+      showToast('当前为游客只读模式，仅管理员登录后可操作');
+      setAuthModalOpen(true);
+      return;
+    }
     if (!activeConv) return;
     if (activeConv.messages.length === 0) {
       showToast('当前对话暂无可复制内容');
@@ -1851,7 +1880,7 @@ export default function App() {
   };
 
   const handleAppendLocalExchange = (userText: string, assistantText: string) => {
-    if (!activeConv) return;
+    if (!isAdmin || !activeConv) return;
     const now = new Date().toISOString();
     setConversations((prev) =>
       prev.map((c) =>
@@ -2227,6 +2256,11 @@ export default function App() {
   };
 
   const handleSaveProvider = (next: ExternalProvider) => {
+    if (!isAdmin) {
+      showToast('仅管理员登录后可修改外接 API');
+      setAuthModalOpen(true);
+      return;
+    }
     setProviders((prev) => {
       const idx = prev.findIndex((p) => p.id === next.id);
       if (idx >= 0) {
@@ -2240,11 +2274,21 @@ export default function App() {
   };
 
   const handleDeleteProvider = (id: string) => {
+    if (!isAdmin) {
+      showToast('仅管理员登录后可删除外接 API');
+      setAuthModalOpen(true);
+      return;
+    }
     setProviders((prev) => prev.filter((p) => p.id !== id));
     showToast('已删除外接 API');
   };
 
   const handleSaveTargetRepoUrl = (url: string) => {
+    if (!isAdmin) {
+      showToast('当前为游客只读模式，仅管理员登录后可修改目标仓库');
+      setAuthModalOpen(true);
+      return;
+    }
     const clean = url.trim() || 'https://github.com/757926525/bcai';
     setTargetRepoUrl(clean);
     const slug = parseRepoSlug(clean);
@@ -2292,8 +2336,8 @@ export default function App() {
     );
   }
 
-  // Site-wide Admin Login Gate: block entire workspace when enabled & not admin
-  if (publicConfig?.requireLoginGate && !isAdmin) {
+  // Site-wide Admin Login Gate (Default): block workspace unless guestMode is enabled or Admin is logged in
+  if (!publicConfig?.guestMode && !isAdmin) {
     return (
       <div className="min-h-dvh w-full wb-bg wb-ink flex flex-col items-center justify-center p-4">
         <div className="w-full max-w-md rounded-2xl border wb-border wb-panel shadow-xl p-6 sm:p-7 space-y-5">
@@ -2303,8 +2347,8 @@ export default function App() {
                 <Lock className="w-5 h-5 wb-accent-text" />
               </div>
               <div>
-                <h1 className="font-display text-lg font-bold wb-ink">BCAI 工作台 · 管理员专属模式</h1>
-                <p className="text-xs wb-muted mt-0.5">管理员已关闭普通用户免登录使用权限</p>
+                <h1 className="font-display text-lg font-bold wb-ink">BCAI 工作台 · 仅管理员登录可用</h1>
+                <p className="text-xs wb-muted mt-0.5">当前处于默认仅管理员模式（未开启游客只读浏览）</p>
               </div>
             </div>
             <button
@@ -2318,7 +2362,7 @@ export default function App() {
           </div>
 
           <div className="rounded-xl border wb-border wb-bg p-3.5 text-xs wb-muted leading-relaxed">
-            当前站点已切换为<strong className="wb-ink">「仅管理员可使用」</strong>。无需配置后台环境变量，直接使用管理员密码即可登录解锁（若后台设置了 <code className="font-mono">ACCESS_PASSWORD</code> 亦可通用），登录后可在设置中随时恢复免登录权限。
+            本工作台默认仅限<strong className="wb-ink">「管理员登录后使用」</strong>。无需预配后台环境变量，直接输入管理员密码或后台 <code className="font-mono">ACCESS_PASSWORD</code> 即可登录解锁；登录后可在设置中按需开启<strong className="wb-ink">「游客模式」</strong>（开启后非管理员免登录仅可浏览主界面与操作界面，不可执行任何操作）。
           </div>
 
           <form onSubmit={handleGateLogin} className="space-y-3">
@@ -2330,7 +2374,7 @@ export default function App() {
                 value={gatePw}
                 onChange={(e) => setGatePw(e.target.value)}
                 placeholder={
-                  publicConfig.hasAdminPassword
+                  publicConfig?.hasAdminPassword
                     ? '输入管理员密码或 ACCESS_PASSWORD'
                     : '首次登录可直接输入并设定管理员密码'
                 }
@@ -2607,7 +2651,7 @@ export default function App() {
                 </button>
               </div>
               <p className="text-[11px] wb-muted px-1 leading-relaxed">
-                默认免登录直接使用编程、绘图与文件对话；历史对话管理、仓库协同、D1 与存储桶、外接 API 配置需管理员登录后显示。
+                当前已开启「游客只读模式」：非管理员可免登录查看主界面与操作界面（编程区、绘图区、对话区），但除管理员外任何人不可执行发送、生成、保存或配置操作。
               </p>
             </div>
           )}
@@ -2925,7 +2969,6 @@ export default function App() {
                 topInfoExpanded={chatTopInfoExpanded}
                 onCopyConversation={handleCopyConversation}
                 isAdmin={isAdmin}
-                allowNonAdminCode={allowNonAdminCode}
                 codingFeatures={codingFeatures}
                 isMobileLayout={isMobileLayout}
                 connectors={connectors}
@@ -2978,7 +3021,6 @@ export default function App() {
                 topInfoExpanded={chatTopInfoExpanded}
                 onCopyConversation={handleCopyConversation}
                 isAdmin={isAdmin}
-                allowNonAdminCode={allowNonAdminCode}
                 codingFeatures={codingFeatures}
                 isMobileLayout={isMobileLayout}
                 connectors={connectors}
@@ -3035,15 +3077,12 @@ export default function App() {
         selectedPlan={settings.plan}
         onSelectPlan={(plan) => setSettings((prev) => ({ ...prev, plan }))}
         isAdmin={isAdmin}
-        requireLoginGate={Boolean(publicConfig?.requireLoginGate)}
-        onToggleLoginGate={handleToggleLoginGate}
-        allowNonAdminCode={allowNonAdminCode}
-        onToggleNonAdminCode={handleToggleNonAdminCode}
-        onLockGateNow={handleLockGateNow}
+        guestMode={Boolean(publicConfig?.guestMode)}
+        onToggleGuestMode={handleToggleGuestMode}
         onAdminLoggedIn={(token) => {
           syncAdminToken(token);
           setIsAdmin(true);
-          showToast('管理员已登录，管理功能区已解锁');
+          showToast('管理员已登录，全站功能与管理区已解锁');
           loadConfigAndAuth(token);
         }}
         onAdminLoggedOut={() => {
@@ -3063,18 +3102,29 @@ export default function App() {
         initialTab={settingsTab}
         onClose={() => setSettingsModalOpen(false)}
         isAdmin={isAdmin}
-        requireLoginGate={Boolean(publicConfig?.requireLoginGate)}
-        onToggleLoginGate={handleToggleLoginGate}
-        allowNonAdminCode={allowNonAdminCode}
-        onToggleNonAdminCode={handleToggleNonAdminCode}
+        guestMode={Boolean(publicConfig?.guestMode)}
+        onToggleGuestMode={handleToggleGuestMode}
         codingFeatures={codingFeatures}
-        onUpdateCodingFeatures={setCodingFeatures}
-        onLockGateNow={handleLockGateNow}
+        onUpdateCodingFeatures={(next) => {
+          if (!isAdmin) {
+            showToast('仅管理员登录后可修改系统设置');
+            setAuthModalOpen(true);
+            return;
+          }
+          setCodingFeatures(next);
+        }}
         providers={providers}
         providerStatuses={providerStatuses}
         publicConfig={publicConfig}
         temperature={settings.temperature}
-        onChangeTemperature={(temperature) => setSettings((prev) => ({ ...prev, temperature }))}
+        onChangeTemperature={(temperature) => {
+          if (!isAdmin) {
+            showToast('仅管理员登录后可修改生成温度');
+            setAuthModalOpen(true);
+            return;
+          }
+          setSettings((prev) => ({ ...prev, temperature }));
+        }}
         themeId={themeId}
         onChangeTheme={(id) => {
           setThemeId(id);
@@ -3092,6 +3142,11 @@ export default function App() {
         onProbeProvider={handleProbeProvider}
         onProbeAll={handleProbeAll}
         onClearAllConversations={() => {
+          if (!isAdmin) {
+            showToast('仅管理员登录后可清空历史对话');
+            setAuthModalOpen(true);
+            return;
+          }
           const fresh = createInitialConversation(
             'code',
             undefined,

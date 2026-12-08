@@ -1,10 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
   BookOpen,
-  Code2,
   ExternalLink,
+  Eye,
   Laptop,
-  Lock,
   Moon,
   Palette,
   Plus,
@@ -34,13 +33,10 @@ interface SettingsModalProps {
   initialTab?: 'providers' | 'guides' | 'appearance';
   onClose: () => void;
   isAdmin: boolean;
-  requireLoginGate: boolean;
-  onToggleLoginGate: (enabled: boolean, initialPassword?: string) => Promise<void>;
-  allowNonAdminCode: boolean;
-  onToggleNonAdminCode: (enabled: boolean) => Promise<void>;
+  guestMode: boolean;
+  onToggleGuestMode: (enabled: boolean) => Promise<void>;
   codingFeatures: CodingFeaturesConfig;
   onUpdateCodingFeatures: (next: CodingFeaturesConfig) => void;
-  onLockGateNow?: () => Promise<void> | void;
   providers: ExternalProvider[];
   providerStatuses: Record<string, ProviderStatusInfo>;
   publicConfig: PublicConfig | null;
@@ -105,13 +101,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   initialTab = 'appearance',
   onClose,
   isAdmin,
-  requireLoginGate,
-  onToggleLoginGate,
-  allowNonAdminCode,
-  onToggleNonAdminCode,
+  guestMode,
+  onToggleGuestMode,
   codingFeatures,
   onUpdateCodingFeatures,
-  onLockGateNow,
   providers,
   providerStatuses,
   publicConfig,
@@ -130,15 +123,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClearAllConversations,
 }) => {
   const [tab, setTab] = useState<'providers' | 'guides' | 'appearance'>(initialTab);
-  const [togglingGate, setTogglingGate] = useState(false);
-  const [togglingNonAdminCode, setTogglingNonAdminCode] = useState(false);
-  const [nonAdminCodeError, setNonAdminCodeError] = useState('');
-  const [gateInitPw, setGateInitPw] = useState('');
-  const [gateSwitchError, setGateSwitchError] = useState('');
+  const [togglingGuest, setTogglingGuest] = useState(false);
+  const [guestSwitchError, setGuestSwitchError] = useState('');
 
   useEffect(() => {
     if (open) {
-      setGateSwitchError('');
+      setGuestSwitchError('');
       if (initialTab === 'providers' && !isAdmin) setTab('guides');
       else setTab(initialTab);
     }
@@ -403,157 +393,63 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           ) : tab === 'providers' && isAdmin ? (
             <>
-              {/* Password-Controlled Guest Access Permission Toggle (No Env Vars Required) */}
-              <div className="rounded-xl border wb-border wb-bg p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="space-y-1 min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-                      <span className="text-sm font-semibold wb-ink">普通用户免登录使用权限开关（管理员密码直控）</span>
-                      <span
-                        className={`px-2 py-0.5 rounded-md text-[11px] font-medium ${
-                          !requireLoginGate
-                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
-                            : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30'
-                        }`}
-                      >
-                        {!requireLoginGate ? '已打开 · 访客免登录可用编程/绘图' : '已关闭 · 仅管理员有使用权限'}
-                      </span>
-                    </div>
-                    <p className="text-xs wb-muted leading-relaxed">
-                      <strong>无需后台环境变量</strong>，凭管理员密码即可一键切换：打开时，普通用户可免登录使用 AI 编程与绘图；关闭后，全站进入管理员专属模式（未登录者将被全屏登录页拦截）。
-                    </p>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    {requireLoginGate && onLockGateNow && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await onLockGateNow();
-                          onClose();
-                        }}
-                        className="h-9 px-3 rounded-lg border border-amber-400/60 bg-amber-500/10 text-xs font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-500/20"
-                      >
-                        立即锁屏验证
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={!requireLoginGate}
-                      disabled={togglingGate}
-                      onClick={async () => {
-                        setGateSwitchError('');
-                        if (!requireLoginGate && !publicConfig?.hasAdminPassword && gateInitPw.trim().length < 4) {
-                          setGateSwitchError('关闭普通用户权限前，请先设置至少 4 位管理员密码，避免锁站后无法解锁。');
-                          return;
-                        }
-                        setTogglingGate(true);
-                        try {
-                          await onToggleLoginGate(
-                            !requireLoginGate,
-                            !requireLoginGate && gateInitPw.trim() ? gateInitPw.trim() : undefined
-                          );
-                          setGateInitPw('');
-                        } catch (err: any) {
-                          setGateSwitchError(err?.message || '切换用户权限失败');
-                        } finally {
-                          setTogglingGate(false);
-                        }
-                      }}
-                      className={`h-9 px-3.5 rounded-lg border text-xs font-medium inline-flex items-center gap-2 transition-colors shrink-0 ${
-                        !requireLoginGate
-                          ? 'bg-emerald-600 border-emerald-600 text-white hover:bg-emerald-700'
-                          : 'bg-amber-600 border-amber-600 text-white hover:bg-amber-700'
-                      } disabled:opacity-50`}
-                    >
-                      <Lock className="w-3.5 h-3.5" />
-                      <span>
-                        {togglingGate
-                          ? '切换中...'
-                          : !requireLoginGate
-                          ? '已打开 · 点击关闭'
-                          : '已关闭 · 点击打开'}
-                      </span>
-                    </button>
-                  </div>
-                </div>
-
-                {!requireLoginGate && !publicConfig?.hasAdminPassword && (
-                  <div className="pt-2 border-t wb-border flex flex-col sm:flex-row sm:items-center gap-2">
-                    <span className="text-xs wb-muted shrink-0">无需后台变量，直接设置管理员密码：</span>
-                    <input
-                      type="password"
-                      value={gateInitPw}
-                      onChange={(e) => setGateInitPw(e.target.value)}
-                      placeholder="输入至少 4 位管理员解锁密码"
-                      className="flex-1 h-9 px-3 rounded-lg border wb-border wb-panel text-xs wb-ink focus:outline-none"
-                    />
-                  </div>
-                )}
-
-                {gateSwitchError && (
-                  <div className="text-xs text-red-600 dark:text-red-400">{gateSwitchError}</div>
-                )}
-              </div>
-
-              {/* Non-Admin Coding Feature Toggle */}
+              {/* Read-Only Guest Mode Switch (Default Admin-Only Execution) */}
               <div className="rounded-xl border wb-border wb-bg p-4 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="space-y-1 min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <Code2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                      <span className="text-sm font-semibold wb-ink">非管理员可使用编程功能开关</span>
+                      <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                      <span className="text-sm font-semibold wb-ink">游客模式开关（仅管理员可操作）</span>
                       <span
                         className={`px-2 py-0.5 rounded-md text-[11px] font-medium ${
-                          allowNonAdminCode
+                          guestMode
                             ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
                             : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30'
                         }`}
                       >
-                        {allowNonAdminCode ? '已允许访客编程' : '已禁用（仅管理员可编程）'}
+                        {guestMode ? '已开启 · 访客可看界面（禁止操作）' : '已关闭 · 仅管理员登录后进入'}
                       </span>
                     </div>
                     <p className="text-xs wb-muted leading-relaxed">
-                      关闭后，未登录管理员的普通访客将无法使用「AI 编程区」及后端代码生成接口（仍可使用普通对话与 AI 绘图）。
+                      站点默认<strong>仅管理员登录后可使用全部功能</strong>。开启「游客模式」后，未登录访客无需登录也能浏览主界面与操作界面，但<strong>除管理员外任何人都不能发起对话、编程、绘图或修改任何配置</strong>。
                     </p>
                   </div>
+
                   <button
                     type="button"
                     role="switch"
-                    aria-checked={allowNonAdminCode}
-                    disabled={togglingNonAdminCode}
+                    aria-checked={guestMode}
+                    disabled={togglingGuest}
                     onClick={async () => {
-                      setNonAdminCodeError('');
-                      setTogglingNonAdminCode(true);
+                      setGuestSwitchError('');
+                      setTogglingGuest(true);
                       try {
-                        await onToggleNonAdminCode(!allowNonAdminCode);
+                        await onToggleGuestMode(!guestMode);
                       } catch (err: any) {
-                        setNonAdminCodeError(err?.message || '切换非管理员编程权限失败');
+                        setGuestSwitchError(err?.message || '切换游客模式失败');
                       } finally {
-                        setTogglingNonAdminCode(false);
+                        setTogglingGuest(false);
                       }
                     }}
-                    className={`h-9 px-3.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 transition-colors shrink-0 ${
-                      allowNonAdminCode
+                    className={`h-9 px-3.5 rounded-lg border text-xs font-medium inline-flex items-center gap-2 transition-colors shrink-0 ${
+                      guestMode
                         ? 'bg-emerald-600 border-emerald-600 text-white hover:bg-emerald-700'
-                        : 'bg-amber-600 border-amber-600 text-white hover:bg-amber-700'
+                        : 'bg-slate-700 border-slate-700 text-white hover:bg-slate-800 dark:bg-slate-600 dark:border-slate-600'
                     } disabled:opacity-50`}
                   >
-                    <Code2 className="w-3.5 h-3.5" />
+                    <Eye className="w-3.5 h-3.5" />
                     <span>
-                      {togglingNonAdminCode
+                      {togglingGuest
                         ? '切换中...'
-                        : allowNonAdminCode
-                        ? '已开启 · 点击关闭'
-                        : '已关闭 · 点击开启'}
+                        : guestMode
+                        ? '游客模式已开启 · 点击关闭'
+                        : '已关闭 · 点击开启游客模式'}
                     </span>
                   </button>
                 </div>
-                {nonAdminCodeError && (
-                  <div className="text-xs text-red-600 dark:text-red-400">{nonAdminCodeError}</div>
+
+                {guestSwitchError && (
+                  <div className="text-xs text-red-600 dark:text-red-400">{guestSwitchError}</div>
                 )}
               </div>
 

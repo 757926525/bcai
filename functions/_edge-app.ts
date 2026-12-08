@@ -18,6 +18,13 @@ import {
   testAndInitExternalDb,
   upsertExternalDbAsset,
 } from './_db-adapters';
+import {
+  classifyUpstreamImageError,
+  isLlmRefusalText,
+  normalizeImageDimensions,
+  sanitizeNegativePromptForSafety,
+  validateImageModelCapability,
+} from './_image-helpers';
 import { type CFEnv } from './_types';
 
 function jsonRes(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
@@ -323,19 +330,11 @@ async function getEdgeAdminPasswordHash(env: CFEnv): Promise<string> {
   return getD1Setting(env, 'admin_pw_hash');
 }
 
-async function getEdgeLoginGate(env: CFEnv): Promise<boolean> {
-  const v = await getD1Setting(env, 'login_gate');
+async function getEdgeGuestMode(env: CFEnv): Promise<boolean> {
+  const v = await getD1Setting(env, 'guest_mode');
   if (v === '1' || v === 'true') return true;
   if (v === '0' || v === 'false') return false;
-  return (env.REQUIRE_LOGIN_GATE || '').toLowerCase() === 'true';
-}
-
-async function getEdgeAllowNonAdminCode(env: CFEnv): Promise<boolean> {
-  const v = await getD1Setting(env, 'allow_non_admin_code');
-  if (v === '0' || v === 'false') return false;
-  if (v === '1' || v === 'true') return true;
-  if ((env.ALLOW_NON_ADMIN_CODE || '').toLowerCase() === 'false') return false;
-  return true;
+  return (env.GUEST_MODE || '').toLowerCase() === 'true';
 }
 
 async function resolveEdgeExternalDbConfig(env: CFEnv): Promise<ExternalDbConfig | null> {
@@ -504,8 +503,7 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
   if (pathname === '/api/config/public' && method === 'GET') {
     const isAdmin = await isEdgeAdmin(request, env);
     const savedHash = await getEdgeAdminPasswordHash(env);
-    const requireLoginGate = await getEdgeLoginGate(env);
-    const allowNonAdminCode = await getEdgeAllowNonAdminCode(env);
+    const guestMode = await getEdgeGuestMode(env);
     const extDb = await resolveEdgeExternalDbConfig(env);
     const s3Cfg = await resolveEdgeS3Config(env);
     const ghOAuth = await resolveEdgeGitOAuthCredentials(env, 'github');
@@ -520,8 +518,7 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
       isAdmin,
       hasAdminPassword: Boolean(env.ACCESS_PASSWORD || savedHash),
       usingEnvPassword: Boolean(env.ACCESS_PASSWORD),
-      requireLoginGate,
-      allowNonAdminCode,
+      guestMode,
       defaultTargetRepoUrl: env.TARGET_REPO_URL || 'https://github.com/757926525/bcai',
       appUrl: getAppUrl(request, env),
       envProviders: {
@@ -588,53 +585,23 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
     });
   }
 
-  if (pathname === '/api/auth/login-gate' && method === 'POST') {
-    if (!(await isEdgeAdmin(request, env))) return jsonRes({ error: '仅限管理员操作' }, 401);
-    const body = (await request.json().catch(() => ({}))) as { enabled?: boolean; initialPassword?: string };
-    const enabled = Boolean(body.enabled);
-    const savedHash = await getEdgeAdminPasswordHash(env);
-    const hasPw = Boolean(env.ACCESS_PASSWORD || savedHash);
-
-    if (enabled && !hasPw) {
-      const initPw = (body.initialPassword || '').trim();
-      if (initPw.length >= 4) {
-        const h = await sha256Hex(initPw);
-        const saved = await setD1Setting(env, 'admin_pw_hash', h);
-        if (!saved) {
-          return jsonRes({ error: 'Edge 模式下保存管理员密码需要绑定 D1 (DB) 或 R2/S3 存储桶，或在环境变量设置 ACCESS_PASSWORD。' }, 400);
-        }
-      } else {
-        return jsonRes({ error: '开启全站登录拦截前，请先设定管理员密码（至少 4 位字符），避免锁站后无法验证身份。' }, 400);
-      }
-    }
-
-    const okSaved = await setD1Setting(env, 'login_gate', enabled ? '1' : '0');
-    if (!okSaved) {
-      return jsonRes({ error: 'Edge 模式下持久化登录门禁开关需要绑定 Cloudflare D1 (DB) 或 R2 (BUCKET)/S3 存储桶，或设置环境变量 REQUIRE_LOGIN_GATE=true。' }, 400);
-    }
-    const updatedHash = await getEdgeAdminPasswordHash(env);
-    return jsonRes({
-      ok: true,
-      requireLoginGate: enabled,
-      hasAdminPassword: Boolean(env.ACCESS_PASSWORD || updatedHash),
-      message: enabled
-        ? '已关闭普通用户免登录权限：仅管理员登录后可使用'
-        : '已开启普通用户免登录权限：普通用户可免登录使用编程与绘图',
-    });
-  }
-
-  if (pathname === '/api/auth/non-admin-code' && method === 'POST') {
+  if (pathname === '/api/auth/guest-mode' && method === 'POST') {
     if (!(await isEdgeAdmin(request, env))) return jsonRes({ error: '仅限管理员操作' }, 401);
     const body = (await request.json().catch(() => ({}))) as { enabled?: boolean };
     const enabled = Boolean(body.enabled);
-    const okSaved = await setD1Setting(env, 'allow_non_admin_code', enabled ? '1' : '0');
+    const okSaved = await setD1Setting(env, 'guest_mode', enabled ? '1' : '0');
     if (!okSaved) {
-      return jsonRes({ error: 'Edge 模式下持久化该开关需绑定 D1 (DB) 或 R2 (BUCKET)/S3，或在环境变量设置 ALLOW_NON_ADMIN_CODE。' }, 400);
+      return jsonRes(
+        { error: 'Edge 模式下持久化游客模式开关需要绑定 D1 (DB) 或 R2 (BUCKET)/S3 存储桶，或设置环境变量 GUEST_MODE=true。' },
+        400
+      );
     }
     return jsonRes({
       ok: true,
-      allowNonAdminCode: enabled,
-      message: enabled ? '已允许非管理员使用 AI 编程功能' : '已关闭非管理员编程权限：非管理员访问 AI 编程区将被拦截',
+      guestMode: enabled,
+      message: enabled
+        ? '已开启游客模式：访客可查看主界面与操作界面（仅管理员可操作）'
+        : '已关闭游客模式：仅管理员登录后可进入并使用全部功能',
     });
   }
 
@@ -754,16 +721,23 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
     return new Response(html, { headers });
   }
 
-  // Enforce global login gate on AI & deploy routes when toggled ON
+  // Enforce Admin-Only execution across all AI, probe & deploy routes (even in read-only guest view mode)
   if (
     (pathname === '/api/chat' ||
       pathname === '/api/image' ||
       pathname === '/api/providers/probe' ||
       pathname.startsWith('/api/deploy/')) &&
-    (await getEdgeLoginGate(env)) &&
     !(await isEdgeAdmin(request, env))
   ) {
-    return jsonRes({ error: '工作台已开启管理员登录拦截开关，请先登录管理员后使用。' }, 401);
+    const guestOn = await getEdgeGuestMode(env);
+    return jsonRes(
+      {
+        error: guestOn
+          ? '当前处于游客只读模式（仅可浏览界面），仅管理员登录后方可执行对话、编程、绘图或导出操作。'
+          : '站点已开启仅管理员使用模式，请先登录管理员账号。',
+      },
+      401
+    );
   }
 
   // Provider live probe
@@ -845,14 +819,7 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
       accountId?: string;
       mode?: 'chat' | 'code' | 'repo';
     };
-    const { model, messages, temperature = 0.7, providerType = 'workers-ai', source = 'env', baseUrl, apiKey, accountId, mode = 'chat' } = body;
-
-    if (mode === 'code' && !(await getEdgeAllowNonAdminCode(env)) && !(await isEdgeAdmin(request, env))) {
-      return jsonRes(
-        { error: '管理员已关闭“非管理员可使用编程功能”开关，请先在右上角登录管理员，或切换至普通对话 / 绘图区。' },
-        403
-      );
-    }
+    const { model, messages, temperature = 0.7, providerType = 'workers-ai', source = 'env', baseUrl, apiKey, accountId } = body;
 
     if (providerType === 'workers-ai' || model.startsWith('@cf/')) {
       const formatted = formatEdgeMessages(messages);
@@ -1170,41 +1137,120 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
     const providerType =
       body.providerType ||
       (model.startsWith('pollinations:') ? 'pollinations' : model.startsWith('@cf/') ? 'workers-ai' : 'pollinations');
+
+    const capCheck = validateImageModelCapability(model, providerType);
+    if (!capCheck.ok) {
+      return jsonRes({ error: capCheck.error, code: capCheck.code }, 400);
+    }
+
     const enhanceMode: 'none' | 'translate' | 'enhance' =
       body.enhanceMode || (body.translate ? 'translate' : 'none');
 
-    const w = Math.min(Math.max(Number(body.width) || 1024, 256), 1536);
-    const h = Math.min(Math.max(Number(body.height) || 1024, 256), 1536);
+    const dimInfo = normalizeImageDimensions(body.width, body.height, providerType, model);
+    let appliedW = dimInfo.width;
+    let appliedH = dimInfo.height;
+    let sizeNote = dimInfo.note || '';
+
     const seedNum =
       body.seed !== undefined && String(body.seed).trim() !== '' && !Number.isNaN(Number(body.seed))
         ? Number(body.seed)
         : undefined;
 
     let finalPrompt = body.prompt.trim();
-    let finalNegative = (body.negativePrompt || '').trim();
+    let finalNegative = sanitizeNegativePromptForSafety(body.negativePrompt || '');
 
     if (enhanceMode !== 'none') {
       const geminiKey = env.GEMINI_API_KEY && env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY' ? env.GEMINI_API_KEY : '';
       const askRewrite = async (instruction: string): Promise<string> => {
         if (geminiKey) {
-          const r = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=${encodeURIComponent(geminiKey)}`,
-            {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: instruction }] }] }),
+          try {
+            const r = await fetch(
+              `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=${encodeURIComponent(geminiKey)}`,
+              {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({
+                  contents: [{ role: 'user', parts: [{ text: instruction }] }],
+                  safetySettings: [
+                    { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_ONLY_HIGH' },
+                    { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_ONLY_HIGH' },
+                    { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_ONLY_HIGH' },
+                    { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_ONLY_HIGH' },
+                  ],
+                }),
+              }
+            );
+            if (r.ok) {
+              const j = (await r.json()) as any;
+              const t = (j?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim().replace(/^["']|["']$/g, '');
+              if (t && !isLlmRefusalText(t)) return t;
             }
-          );
-          if (r.ok) {
-            const j = (await r.json()) as any;
-            const t = j?.candidates?.[0]?.content?.parts?.[0]?.text;
-            if (typeof t === 'string' && t.trim()) return t.trim().replace(/^["']|["']$/g, '');
+          } catch {
+            // fall through
           }
-        } else if (env.AI) {
-          const tr = (await env.AI.run('@cf/meta/llama-3.1-8b-instruct', {
-            messages: [{ role: 'user', content: instruction }],
-          })) as { response?: string };
-          if (tr?.response) return tr.response.trim().replace(/^["']|["']$/g, '');
+        }
+
+        if (env.AI) {
+          try {
+            const tr = (await env.AI.run('@cf/meta/llama-3.1-8b-instruct', {
+              messages: [{ role: 'user', content: instruction }],
+            })) as { response?: string };
+            const out = (tr?.response || '').trim().replace(/^["']|["']$/g, '');
+            if (out && !isLlmRefusalText(out)) return out;
+          } catch {
+            // fall through
+          }
+        }
+
+        const fallbacks: Array<{ url: string; key: string; model: string }> = [];
+        if (env.GROQ_API_KEY) {
+          fallbacks.push({
+            url: `${(env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1').replace(/\/+$/, '')}/chat/completions`,
+            key: env.GROQ_API_KEY,
+            model: 'llama-3.1-8b-instant',
+          });
+        }
+        if (env.OPENROUTER_API_KEY) {
+          fallbacks.push({
+            url: 'https://openrouter.ai/api/v1/chat/completions',
+            key: env.OPENROUTER_API_KEY,
+            model: 'meta-llama/llama-3.3-70b-instruct:free',
+          });
+        }
+        if (env.DEEPSEEK_API_KEY) {
+          fallbacks.push({
+            url: `${(env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com/v1').replace(/\/+$/, '')}/chat/completions`,
+            key: env.DEEPSEEK_API_KEY,
+            model: 'deepseek-chat',
+          });
+        }
+        if (env.OPENAI_API_KEY) {
+          fallbacks.push({
+            url: `${(env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, '')}/chat/completions`,
+            key: env.OPENAI_API_KEY,
+            model: (env.OPENAI_MODELS || 'gpt-4o-mini').split(',')[0].trim() || 'gpt-4o-mini',
+          });
+        }
+        for (const cfg of fallbacks) {
+          try {
+            const r = await fetch(cfg.url, {
+              method: 'POST',
+              headers: { authorization: `Bearer ${cfg.key}`, 'content-type': 'application/json' },
+              body: JSON.stringify({
+                model: cfg.model,
+                messages: [{ role: 'user', content: instruction }],
+                temperature: 0.3,
+                max_tokens: 240,
+              }),
+            });
+            if (r.ok) {
+              const j = (await r.json()) as { choices?: Array<{ message?: { content?: string } }> };
+              const out = (j?.choices?.[0]?.message?.content || '').trim().replace(/^["']|["']$/g, '');
+              if (out && !isLlmRefusalText(out)) return out;
+            }
+          } catch {
+            // continue
+          }
         }
         return '';
       };
@@ -1212,20 +1258,27 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
       try {
         if (enhanceMode === 'enhance') {
           const out = await askRewrite(
-            `You are an expert visual prompt engineer for FLUX/SDXL/Kolors. Translate or refine this prompt into precise English, strictly preserving EVERY subject, count, spatial relation, color, action, and quoted text, while adding fitting lighting, composition, and texture (<= 95 words, output ONLY the final prompt):\n${finalPrompt}`
+            `You are an expert visual prompt engineer for FLUX/SDXL/Kolors.
+Translate the following prompt into precise, natural English (or refine it if already English).
+CRITICAL RULES:
+- Strictly preserve EVERY subject, exact count, spatial position, color, action, clothing, and any exact quoted text requested by the user.
+- Do NOT invent contradictory objects or replace the user's subject.
+- Add only fitting lighting, camera lens/composition, and crisp rendering details.
+- Output ONLY a single concise paragraph (<= 95 words), no explanations or markdown quotes.
+User prompt: ${finalPrompt}`
           );
           if (out) finalPrompt = out;
         } else if (/[\u4e00-\u9fff]/.test(finalPrompt)) {
           const out = await askRewrite(
-            `Translate this image prompt accurately into concise, vivid English preserving all subjects, counts, and colors. Output ONLY the prompt:\n${finalPrompt}`
+            `Translate this image prompt faithfully into concise, exact English for image generation, preserving every subject, count, spatial relationship, color, and quoted text. Output ONLY the English prompt:\n${finalPrompt}`
           );
           if (out) finalPrompt = out;
         }
         if (finalNegative && /[\u4e00-\u9fff]/.test(finalNegative)) {
           const outNeg = await askRewrite(
-            `Translate these negative prompt tags into concise comma-separated English tags. Output ONLY the tags:\n${finalNegative}`
+            `Translate these image negative prompt exclusions into concise comma-separated English visual quality tags (e.g. blurry, watermark, extra fingers). Output ONLY the English tags:\n${finalNegative}`
           );
-          if (outNeg) finalNegative = outNeg;
+          if (outNeg) finalNegative = sanitizeNegativePromptForSafety(outNeg);
         }
       } catch {
         // fallback to raw prompt
@@ -1238,163 +1291,243 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
       finalNegative = finalNegative ? `${finalNegative}, ${preset.neg}` : preset.neg;
     }
 
-    const imageHeaders = (ctype = 'image/png'): Record<string, string> => ({
+    const buildImageHeaders = (ctype = 'image/png'): Record<string, string> => ({
       'content-type': ctype,
       'x-final-prompt': encodeURIComponent(finalPrompt),
+      'x-applied-size': `${appliedW}x${appliedH}`,
+      ...(sizeNote ? { 'x-size-note': encodeURIComponent(sizeNote) } : {}),
       ...(finalNegative ? { 'x-final-negative': encodeURIComponent(finalNegative) } : {}),
     });
 
-    if (providerType === 'pollinations') {
-      const pollModel = model.replace(/^pollinations:/, '') || 'flux';
-      const qs = new URLSearchParams({
-        model: pollModel,
-        width: String(w),
-        height: String(h),
-        nologo: 'true',
-        enhance: String(enhanceMode === 'enhance'),
-      });
-      if (seedNum !== undefined) qs.set('seed', String(seedNum));
-      if (finalNegative) qs.set('negative_prompt', finalNegative);
-      const pollUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(finalPrompt)}?${qs.toString()}`;
-      let upstream = await fetch(pollUrl);
-      if (upstream.status >= 500 || upstream.status === 429) {
-        await new Promise((r) => setTimeout(r, 900));
-        upstream = await fetch(pollUrl);
-      }
-      if (!upstream.ok) {
-        return jsonRes({ error: `Pollinations HTTP ${upstream.status}: ${(await upstream.text()).slice(0, 160)}` }, upstream.status);
-      }
-      return new Response(upstream.body, {
-        headers: imageHeaders(upstream.headers.get('content-type') || 'image/jpeg'),
-      });
-    }
+    const attemptEdgeGenerate = async (opts: {
+      promptText: string;
+      negText: string;
+      targetW: number;
+      targetH: number;
+      omitDims?: boolean;
+    }): Promise<{ ok: true; data: BodyInit; contentType: string } | { ok: false; status: number; bodyText: string }> => {
+      if (providerType === 'pollinations') {
+        const pollModel = model.replace(/^pollinations:/, '') || 'flux';
+        const qs = new URLSearchParams({
+          model: pollModel,
+          width: String(opts.targetW),
+          height: String(opts.targetH),
+          nologo: 'true',
+          enhance: 'false',
+          safe: 'false',
+        });
+        if (seedNum !== undefined) qs.set('seed', String(seedNum));
+        if (opts.negText) qs.set('negative_prompt', opts.negText);
+        if (env.POLLINATIONS_API_KEY) qs.set('key', env.POLLINATIONS_API_KEY);
 
-    if (providerType === 'siliconflow') {
-      const token = (body.apiKey || '').trim();
-      if (!token) return jsonRes({ error: '请在外接绘图配置中填写 SiliconFlow API Key' }, 400);
-      const target = (body.baseUrl || 'https://api.siliconflow.cn/v1/images/generations').trim();
-      assertSafeExternalUrl(target);
-      const upstream = await fetch(target, {
-        method: 'POST',
-        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-        body: JSON.stringify({
-          model: model || 'Kwai-Kolors/Kolors',
-          prompt: finalPrompt,
-          ...(finalNegative ? { negative_prompt: finalNegative } : {}),
-          image_size: `${w}x${h}`,
-          num_inference_steps: Math.min(Math.max(Number(body.steps) || 20, 1), 50),
-          guidance_scale: Number(body.guidance) || 7.5,
-          ...(seedNum !== undefined ? { seed: seedNum } : {}),
-        }),
-      });
-      if (!upstream.ok) return jsonRes({ error: await upstream.text() }, upstream.status);
-      const j = (await upstream.json()) as any;
-      const b64 = j?.data?.[0]?.b64_json;
-      if (b64) {
-        const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-        return new Response(bin, { headers: imageHeaders('image/png') });
+        const pollUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(opts.promptText)}?${qs.toString()}`;
+        let upstream = await fetch(pollUrl, {
+          headers: env.POLLINATIONS_API_KEY ? { authorization: `Bearer ${env.POLLINATIONS_API_KEY}` } : undefined,
+        });
+        if (upstream.status >= 500) {
+          await new Promise((r) => setTimeout(r, 900));
+          upstream = await fetch(pollUrl);
+        }
+        const ctype = (upstream.headers.get('content-type') || '').toLowerCase();
+        if (!upstream.ok || !ctype.startsWith('image/')) {
+          const txt = await upstream.text().catch(() => '');
+          return { ok: false, status: upstream.ok ? 422 : upstream.status, bodyText: txt || `Pollinations returned ${ctype}` };
+        }
+        return { ok: true, data: upstream.body || (await upstream.arrayBuffer()), contentType: ctype };
       }
-      const imgUrl = j?.images?.[0]?.url || j?.data?.[0]?.url;
-      if (!imgUrl) return jsonRes({ error: 'SiliconFlow 未返回图像 URL' }, 500);
-      assertSafeExternalUrl(imgUrl);
-      const imgRes = await fetch(imgUrl);
-      if (!imgRes.ok) return jsonRes({ error: `下载图像失败 HTTP ${imgRes.status}` }, 502);
-      return new Response(imgRes.body, { headers: imageHeaders(imgRes.headers.get('content-type') || 'image/png') });
-    }
 
-    if (providerType === 'huggingface') {
-      const token = (body.apiKey || '').trim();
-      if (!token) return jsonRes({ error: '请在外接绘图配置中填写 Hugging Face Access Token' }, 400);
-      const cleanBase = (body.baseUrl || 'https://router.huggingface.co/hf-inference/models').trim().replace(/\/+$/, '');
-      const cleanModel = model.replace(/^\/+/, '');
-      const target = cleanBase.endsWith(cleanModel) ? cleanBase : `${cleanBase}/${cleanModel}`;
-      assertSafeExternalUrl(target);
-      const upstream = await fetch(target, {
-        method: 'POST',
-        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-        body: JSON.stringify({
-          inputs: finalPrompt,
-          parameters: {
-            ...(finalNegative ? { negative_prompt: finalNegative } : {}),
-            width: w,
-            height: h,
-            num_inference_steps: Math.min(Math.max(Number(body.steps) || 25, 1), 50),
+      if (providerType === 'siliconflow') {
+        const token = (body.apiKey || '').trim();
+        if (!token) return { ok: false, status: 400, bodyText: '请在外接绘图配置中填写 SiliconFlow API Key' };
+        const target = (body.baseUrl || 'https://api.siliconflow.cn/v1/images/generations').trim();
+        assertSafeExternalUrl(target);
+        const upstream = await fetch(target, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({
+            model: model || 'Kwai-Kolors/Kolors',
+            prompt: opts.promptText,
+            ...(opts.negText ? { negative_prompt: opts.negText } : {}),
+            image_size: `${opts.targetW}x${opts.targetH}`,
+            num_inference_steps: Math.min(Math.max(Number(body.steps) || 20, 1), 50),
             guidance_scale: Number(body.guidance) || 7.5,
             ...(seedNum !== undefined ? { seed: seedNum } : {}),
-          },
-        }),
-      });
-      if (!upstream.ok) return jsonRes({ error: await upstream.text() }, upstream.status);
-      return new Response(upstream.body, { headers: imageHeaders(upstream.headers.get('content-type') || 'image/png') });
-    }
-
-    if (providerType === 'openai-image') {
-      const token = (body.apiKey || '').trim();
-      if (!token) return jsonRes({ error: '请在外接绘图配置中填写兼容接口 API Key' }, 400);
-      const cleanBase = (body.baseUrl || 'https://api.together.xyz/v1/images/generations').trim().replace(/\/+$/, '');
-      const target = cleanBase.endsWith('/images/generations') ? cleanBase : `${cleanBase}/images/generations`;
-      assertSafeExternalUrl(target);
-      const upstream = await fetch(target, {
-        method: 'POST',
-        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ model, prompt: finalPrompt, size: `${w}x${h}`, n: 1 }),
-      });
-      if (!upstream.ok) return jsonRes({ error: await upstream.text() }, upstream.status);
-      const j = (await upstream.json()) as any;
-      const b64 = j?.data?.[0]?.b64_json;
-      if (b64) {
-        const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-        return new Response(bin, { headers: imageHeaders('image/png') });
-      }
-      const imgUrl = j?.data?.[0]?.url;
-      if (!imgUrl) return jsonRes({ error: '外接绘图接口未返回图像 URL' }, 500);
-      assertSafeExternalUrl(imgUrl);
-      const imgRes = await fetch(imgUrl);
-      if (!imgRes.ok) return jsonRes({ error: `下载图像失败 HTTP ${imgRes.status}` }, 502);
-      return new Response(imgRes.body, { headers: imageHeaders(imgRes.headers.get('content-type') || 'image/png') });
-    }
-
-    // Workers AI Image Models
-    const input: Record<string, unknown> = { prompt: finalPrompt, num_steps: body.steps || 4 };
-    if (!model.includes('flux-1-schnell')) {
-      input.width = w;
-      input.height = h;
-      if (finalNegative) input.negative_prompt = finalNegative;
-      if (typeof body.guidance === 'number' && !Number.isNaN(body.guidance)) input.guidance = body.guidance;
-    }
-    if (seedNum !== undefined) {
-      input.seed = seedNum;
-    }
-
-    if (env.AI && !body.apiKey) {
-      try {
-        const out = await env.AI.run(model, input);
-        if (out && typeof out === 'object' && 'image' in (out as Record<string, unknown>)) {
-          const b64 = (out as { image: string }).image;
+          }),
+        });
+        if (!upstream.ok) return { ok: false, status: upstream.status, bodyText: await upstream.text().catch(() => '') };
+        const j = (await upstream.json()) as any;
+        const b64 = j?.data?.[0]?.b64_json;
+        if (b64) {
           const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-          return new Response(bin, { headers: imageHeaders('image/png') });
+          return { ok: true, data: bin, contentType: 'image/png' };
         }
-        return new Response(out as BodyInit, { headers: imageHeaders('image/png') });
-      } catch (aiErr: any) {
-        const msg = aiErr?.message || 'Cloudflare Workers AI 绘图受限或调用失败';
-        const status = /limit|quota|429|neurons/i.test(msg) ? 429 : 500;
-        return jsonRes({ error: msg }, status);
+        const imgUrl = j?.images?.[0]?.url || j?.data?.[0]?.url;
+        if (!imgUrl) return { ok: false, status: 500, bodyText: 'SiliconFlow 未返回图像 URL' };
+        assertSafeExternalUrl(imgUrl);
+        const imgRes = await fetch(imgUrl);
+        if (!imgRes.ok) return { ok: false, status: 502, bodyText: `下载图像失败 HTTP ${imgRes.status}` };
+        return { ok: true, data: imgRes.body || (await imgRes.arrayBuffer()), contentType: imgRes.headers.get('content-type') || 'image/png' };
       }
+
+      if (providerType === 'huggingface') {
+        const token = (body.apiKey || '').trim();
+        if (!token) return { ok: false, status: 400, bodyText: '请在外接绘图配置中填写 Hugging Face Access Token' };
+        const cleanBase = (body.baseUrl || 'https://router.huggingface.co/hf-inference/models').trim().replace(/\/+$/, '');
+        const cleanModel = model.replace(/^\/+/, '');
+        const target = cleanBase.endsWith(cleanModel) ? cleanBase : `${cleanBase}/${cleanModel}`;
+        assertSafeExternalUrl(target);
+        const upstream = await fetch(target, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({
+            inputs: opts.promptText,
+            parameters: {
+              ...(opts.negText ? { negative_prompt: opts.negText } : {}),
+              ...(opts.omitDims ? {} : { width: opts.targetW, height: opts.targetH }),
+              num_inference_steps: Math.min(Math.max(Number(body.steps) || 25, 1), 50),
+              guidance_scale: Number(body.guidance) || 7.5,
+              ...(seedNum !== undefined ? { seed: seedNum } : {}),
+            },
+          }),
+        });
+        if (!upstream.ok) return { ok: false, status: upstream.status, bodyText: await upstream.text().catch(() => '') };
+        const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+        if (!ct.startsWith('image/') && !ct.includes('octet-stream')) {
+          return { ok: false, status: 422, bodyText: await upstream.text().catch(() => '') };
+        }
+        return { ok: true, data: upstream.body || (await upstream.arrayBuffer()), contentType: ct || 'image/png' };
+      }
+
+      if (providerType === 'openai-image') {
+        const token = (body.apiKey || '').trim();
+        if (!token) return { ok: false, status: 400, bodyText: '请在外接绘图配置中填写兼容接口 API Key' };
+        const cleanBase = (body.baseUrl || 'https://api.together.xyz/v1/images/generations').trim().replace(/\/+$/, '');
+        const target = cleanBase.endsWith('/images/generations') ? cleanBase : `${cleanBase}/images/generations`;
+        assertSafeExternalUrl(target);
+        const upstream = await fetch(target, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ model, prompt: opts.promptText, size: `${opts.targetW}x${opts.targetH}`, n: 1 }),
+        });
+        if (!upstream.ok) return { ok: false, status: upstream.status, bodyText: await upstream.text().catch(() => '') };
+        const j = (await upstream.json()) as any;
+        const b64 = j?.data?.[0]?.b64_json;
+        if (b64) {
+          const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+          return { ok: true, data: bin, contentType: 'image/png' };
+        }
+        const imgUrl = j?.data?.[0]?.url;
+        if (!imgUrl) return { ok: false, status: 500, bodyText: '外接绘图接口未返回图像 URL' };
+        assertSafeExternalUrl(imgUrl);
+        const imgRes = await fetch(imgUrl);
+        if (!imgRes.ok) return { ok: false, status: 502, bodyText: `下载图像失败 HTTP ${imgRes.status}` };
+        return { ok: true, data: imgRes.body || (await imgRes.arrayBuffer()), contentType: imgRes.headers.get('content-type') || 'image/png' };
+      }
+
+      // Workers AI Image Models
+      const input: Record<string, unknown> = { prompt: opts.promptText, num_steps: body.steps || 4 };
+      if (!opts.omitDims && !model.includes('flux-1-schnell')) {
+        input.width = opts.targetW;
+        input.height = opts.targetH;
+        if (opts.negText) input.negative_prompt = opts.negText;
+        if (typeof body.guidance === 'number' && !Number.isNaN(body.guidance)) input.guidance = body.guidance;
+      }
+      if (seedNum !== undefined) {
+        input.seed = seedNum;
+      }
+
+      if (env.AI && !body.apiKey) {
+        try {
+          const out = await env.AI.run(model, input);
+          if (out && typeof out === 'object' && 'image' in (out as Record<string, unknown>)) {
+            const b64 = (out as { image: string }).image;
+            const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+            return { ok: true, data: bin, contentType: 'image/png' };
+          }
+          return { ok: true, data: out as BodyInit, contentType: 'image/png' };
+        } catch (aiErr: any) {
+          const msg = aiErr?.message || 'Cloudflare Workers AI 绘图受限或调用失败';
+          const status = /limit|quota|429|neurons/i.test(msg) ? 429 : 500;
+          return { ok: false, status, bodyText: msg };
+        }
+      }
+      const acc = body.accountId || env.CF_ACCOUNT_ID || '';
+      const tok = body.apiKey || env.CF_API_TOKEN || '';
+      if (!acc || !tok) {
+        return {
+          ok: false,
+          status: 400,
+          bodyText: '未绑定 Cloudflare Workers AI (env.AI) 或 CF_ACCOUNT_ID/CF_API_TOKEN（或先切换至顶部 Pollinations 免 Key 引擎）',
+        };
+      }
+      const upstream = await fetch(`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(acc)}/ai/run/${model}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json' },
+        body: JSON.stringify(input),
+      });
+      if (!upstream.ok) return { ok: false, status: upstream.status, bodyText: await upstream.text().catch(() => 'Workers AI 绘图失败') };
+      const ct = upstream.headers.get('content-type') || 'image/png';
+      if (ct.includes('application/json')) {
+        const json = (await upstream.json()) as { result?: { image?: string }; image?: string };
+        const b64 = json?.result?.image || json?.image;
+        if (!b64) return { ok: false, status: 500, bodyText: 'Workers AI 未返回有效图像数据' };
+        const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+        return { ok: true, data: bin, contentType: 'image/png' };
+      }
+      return { ok: true, data: upstream.body || (await upstream.arrayBuffer()), contentType: ct };
+    };
+
+    try {
+      let result = await attemptEdgeGenerate({
+        promptText: finalPrompt,
+        negText: finalNegative,
+        targetW: appliedW,
+        targetH: appliedH,
+        omitDims: dimInfo.omitSize,
+      });
+
+      if (!result.ok) {
+        const errInfo = classifyUpstreamImageError(result.status, result.bodyText, model, providerType);
+        if (errInfo.code === 'SENSITIVE_CONTENT_BLOCKED' && finalNegative) {
+          const retrySafety = await attemptEdgeGenerate({
+            promptText: `${finalPrompt}, clean artistic editorial composition`,
+            negText: '',
+            targetW: appliedW,
+            targetH: appliedH,
+            omitDims: dimInfo.omitSize,
+          });
+          if (retrySafety.ok) {
+            finalNegative = '';
+            result = retrySafety;
+          }
+        } else if (errInfo.code === 'DIMENSION_ERROR' && (appliedW !== 1024 || appliedH !== 1024)) {
+          const retryDim = await attemptEdgeGenerate({
+            promptText: finalPrompt,
+            negText: finalNegative,
+            targetW: 1024,
+            targetH: 1024,
+            omitDims: false,
+          });
+          if (retryDim.ok) {
+            appliedW = 1024;
+            appliedH = 1024;
+            sizeNote = '当前接口不接受该自定义尺寸，已自动回退 1024×1024 生成成功';
+            result = retryDim;
+          }
+        }
+      }
+
+      if (!result.ok) {
+        const finalErr = classifyUpstreamImageError(result.status, result.bodyText, model, providerType);
+        return jsonRes({ error: finalErr.message, code: finalErr.code }, finalErr.status);
+      }
+
+      return new Response(result.data, {
+        headers: buildImageHeaders(result.contentType),
+      });
+    } catch (err: any) {
+      return jsonRes({ error: err?.message || '图像生成失败' }, 500);
     }
-    const acc = body.accountId || env.CF_ACCOUNT_ID || '';
-    const tok = body.apiKey || env.CF_API_TOKEN || '';
-    if (!acc || !tok) {
-      return jsonRes({ error: '未绑定 Cloudflare Workers AI (env.AI) 或 CF_ACCOUNT_ID/CF_API_TOKEN（或先切换至顶部 Pollinations 免 Key 引擎）' }, 400);
-    }
-    const upstream = await fetch(`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(acc)}/ai/run/${model}`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json' },
-      body: JSON.stringify(input),
-    });
-    if (!upstream.ok) return jsonRes({ error: await upstream.text() }, upstream.status);
-    return new Response(upstream.body, {
-      headers: imageHeaders(upstream.headers.get('content-type') || 'image/png'),
-    });
   }
 
   // Admin Guard for DB / Bucket / Sync / Git / Connectors

@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  ArrowLeftRight,
   Check,
   CloudDownload,
   CloudUpload,
@@ -9,6 +11,7 @@ import {
   Download,
   HardDrive,
   Image as ImageIcon,
+  Lock,
   Maximize2,
   Plus,
   RefreshCw,
@@ -80,12 +83,18 @@ const NEGATIVE_PRESETS = [
 
 const QUICK_SIZES: Array<{ value: string; label: string }> = [
   { value: '1024x1024', label: '1:1 方图 (1024×1024)' },
-  { value: '1280x720', label: '16:9 横屏壁纸 (1280×720)' },
+  { value: '1280x720', label: '16:9 横屏高清 (1280×720)' },
   { value: '720x1280', label: '9:16 竖屏海报 (720×1280)' },
   { value: '1024x768', label: '4:3 标准横图 (1024×768)' },
   { value: '768x1024', label: '3:4 标准竖图 (768×1024)' },
+  { value: '1200x800', label: '3:2 摄影横幅 (1200×800)' },
+  { value: '800x1200', label: '2:3 人像摄影 (800×1200)' },
+  { value: '1344x576', label: '21:9 超宽银幕 (1344×576)' },
   { value: '512x512', label: '1:1 极速预览 (512×512)' },
 ];
+
+const TEXT_ONLY_HINT_PATTERN =
+  /^(deepseek-(chat|reasoner|coder|v\d|r\d)|gpt-(3\.5|4(?!.*image)|5|o1|o3)|claude-|grok-|moonshot-|glm-|ernie-|qwen[-/]?\d|llama[-/]?\d|mistral-|mixtral-|gemma|phi-|gemini-(?!.*image)|@cf\/(meta\/llama|qwen\/|deepseek-ai\/)|.*-(instruct|chat|coder|reasoner|embed|whisper|tts))/i;
 
 export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
   isAdmin,
@@ -104,6 +113,8 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
   const [stylePreset, setStylePreset] = useState<string>('none');
   const [enhanceMode, setEnhanceMode] = useState<'enhance' | 'translate' | 'none'>('enhance');
   const [size, setSize] = useState('1024x1024');
+  const [widthText, setWidthText] = useState('1024');
+  const [heightText, setHeightText] = useState('1024');
   const [steps, setSteps] = useState(ORIGINAL_IMAGE_MODELS[0].defaultSteps);
   const [guidance, setGuidance] = useState(7.5);
   const [seed, setSeed] = useState('');
@@ -182,6 +193,81 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
   const selectedExternal = externalModelOptions.find((m) => m.id === modelId);
   const selectedMeta = selectedExternal || selectedBuiltin || ORIGINAL_IMAGE_MODELS[0];
 
+  const parsedWidth = Math.min(Math.max(Number.parseInt(widthText, 10) || 1024, 256), 2048);
+  const parsedHeight = Math.min(Math.max(Number.parseInt(heightText, 10) || 1024, 256), 2048);
+  const isPresetSize = QUICK_SIZES.some((sz) => sz.value === `${parsedWidth}x${parsedHeight}`);
+
+  const applyPresetSize = (val: string) => {
+    if (val === '__custom__') return;
+    setSize(val);
+    const [pw, ph] = val.split('x');
+    if (pw && ph) {
+      setWidthText(pw);
+      setHeightText(ph);
+    }
+  };
+
+  const applyCustomWidthHeight = (nextWText: string, nextHText: string) => {
+    setWidthText(nextWText);
+    setHeightText(nextHText);
+    const pw = Number.parseInt(nextWText, 10);
+    const ph = Number.parseInt(nextHText, 10);
+    if (!Number.isNaN(pw) && !Number.isNaN(ph) && pw > 0 && ph > 0) {
+      const cw = Math.min(Math.max(pw, 256), 2048);
+      const ch = Math.min(Math.max(ph, 256), 2048);
+      setSize(`${cw}x${ch}`);
+    }
+  };
+
+  const handleSwapDimensions = () => {
+    if (!requireAdminDraw()) return;
+    applyCustomWidthHeight(heightText, widthText);
+  };
+
+  const requireAdminDraw = (tip = '当前为游客只读模式，仅管理员登录后可操作绘图'): boolean => {
+    if (isAdmin) return true;
+    onShowToast?.(tip);
+    onOpenAuthModal?.();
+    return false;
+  };
+
+  // Live capability & custom dimension note for selected model
+  const modelHintInfo = useMemo(() => {
+    const rawId = selectedExternal ? selectedExternal.rawModelId : selectedMeta.id;
+    const pType = selectedMeta.providerType;
+    if (TEXT_ONLY_HINT_PATTERN.test(rawId.trim())) {
+      return {
+        level: 'error' as const,
+        text: `模型「${rawId}」属于文本/代码模型，不支持图像生成，请更换为 FLUX / Kolors / SDXL 等生图模型。`,
+      };
+    }
+    if (selectedExternal && !selectedExternal.provider.apiKey.trim()) {
+      return {
+        level: 'warn' as const,
+        text: `外接绘图渠道「${selectedExternal.provider.name}」尚未填写 API Key，点击生成前请先在「外接免费绘图 API」中配置密钥（或切回免 Key 的 Pollinations FLUX）。`,
+      };
+    }
+    if (!selectedMeta.supportsCustomSize) {
+      return {
+        level: 'info' as const,
+        text: '当前模型固定输出 1024×1024；若需要任意比例/自定义分辨率，请使用 Pollinations FLUX、Leonardo 或 SDXL / Kolors。',
+      };
+    }
+    if (pType === 'workers-ai' && (parsedWidth > 1024 || parsedHeight > 1024 || parsedWidth % 8 !== 0 || parsedHeight % 8 !== 0)) {
+      return {
+        level: 'info' as const,
+        text: `Cloudflare Workers AI 将在后端自动把 ${parsedWidth}×${parsedHeight} 等比对齐缩放至模型支持上限，避免自定义尺寸生成失败。`,
+      };
+    }
+    if (pType === 'siliconflow' && (parsedWidth % 64 !== 0 || parsedHeight % 64 !== 0 || parsedWidth < 512 || parsedHeight < 512)) {
+      return {
+        level: 'info' as const,
+        text: `硅基流动 Kolors 要求分辨率为 64 的倍数且 >=512，生成时后端会自动等比对齐至最接近的合法规格。`,
+      };
+    }
+    return null;
+  }, [selectedExternal, selectedMeta, parsedWidth, parsedHeight]);
+
   const handleModelChange = (id: string) => {
     setModelId(id);
     const b = ORIGINAL_IMAGE_MODELS.find((x) => x.id === id);
@@ -196,10 +282,12 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
   };
 
   const handleUpdateExternalProvider = (id: string, patch: Partial<ExternalImageProvider>) => {
+    if (!requireAdminDraw()) return;
     setExternalImageProviders((prev) => prev.map((p) => (p.id === id ? { ...p, ...patch } : p)));
   };
 
   const handleAddExternalProvider = () => {
+    if (!requireAdminDraw()) return;
     const next: ExternalImageProvider = {
       id: `img-custom-${uid()}`,
       name: '自定义绘图接口',
@@ -213,6 +301,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
   };
 
   const handleDeleteExternalProvider = (id: string) => {
+    if (!requireAdminDraw()) return;
     setExternalImageProviders((prev) => prev.filter((p) => p.id !== id));
     if (selectedExternal?.provider.id === id) {
       setModelId(ORIGINAL_IMAGE_MODELS[0].id);
@@ -220,6 +309,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
   };
 
   const generateWithParams = async (overrideModelId?: string) => {
+    if (!requireAdminDraw()) return;
     const clean = prompt.trim();
     if (!clean || busy) return;
 
@@ -241,6 +331,10 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
       ? extOption.providerType
       : activeMeta.providerType;
 
+    const reqWidth = parsedWidth;
+    const reqHeight = parsedHeight;
+    const requestedSizeStr = `${reqWidth}x${reqHeight}`;
+
     setCards((prev) => [
       {
         id: cardId,
@@ -250,7 +344,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
         modelId: targetModelId,
         providerType: effectiveProviderType,
         stylePreset,
-        size,
+        size: requestedSizeStr,
         guidance,
         seed: seed.trim() || undefined,
         url: '',
@@ -260,7 +354,8 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
       ...prev,
     ]);
 
-    const [w, h] = size.split('x').map(Number);
+    const w = reqWidth;
+    const h = reqHeight;
 
     try {
       const res = await fetch('/api/image', {
@@ -291,14 +386,17 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
 
       if (!res.ok) {
         let msg = `生成失败 (HTTP ${res.status})`;
+        let errorCode: string | undefined;
         try {
           const j = await res.json();
           if (j?.error) msg = j.error;
+          if (j?.code) errorCode = j.code;
         } catch {
           // ignore
         }
-        const err = new Error(msg) as Error & { statusCode?: number };
+        const err = new Error(msg) as Error & { statusCode?: number; errorCode?: string };
         err.statusCode = res.status;
+        err.errorCode = errorCode;
         throw err;
       }
 
@@ -306,10 +404,17 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
       const dataUrl = await blobToDataUrl(blob);
       let finalPrompt = clean;
       let finalNegative = negativePrompt.trim();
+      let appliedSize = requestedSizeStr;
       try {
         finalPrompt = decodeURIComponent(res.headers.get('x-final-prompt') || clean);
         const negHdr = res.headers.get('x-final-negative');
         if (negHdr) finalNegative = decodeURIComponent(negHdr);
+        const sizeHdr = res.headers.get('x-applied-size');
+        if (sizeHdr) appliedSize = sizeHdr;
+        const sizeNoteHdr = res.headers.get('x-size-note');
+        if (sizeNoteHdr) {
+          onShowToast?.(decodeURIComponent(sizeNoteHdr));
+        }
       } catch {
         // keep clean
       }
@@ -322,7 +427,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
         modelId: targetModelId,
         providerType: effectiveProviderType,
         stylePreset,
-        size,
+        size: appliedSize,
         guidance,
         seed: seed.trim() || undefined,
         url: dataUrl,
@@ -335,6 +440,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
       await upsertGalleryImage(completedCard);
     } catch (err: any) {
       const statusCode = Number(err?.statusCode) || undefined;
+      const errorCode = err?.errorCode as string | undefined;
       const msg = err?.message || '图像生成失败';
       setCards((prev) =>
         prev.map((c) =>
@@ -353,6 +459,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
           scope: 'image',
           rawMessage: msg,
           statusCode,
+          errorCode,
           modelId: effectiveModelName,
           providerType: effectiveProviderType,
         });
@@ -381,11 +488,12 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
   const handleGenerate = () => generateWithParams();
 
   const handleRemixCard = (c: GeneratedImageCard) => {
+    if (!requireAdminDraw()) return;
     setPrompt(c.prompt);
     setNegativePrompt(c.negativePrompt || '');
     if (c.modelId) handleModelChange(c.modelId);
     if (c.stylePreset) setStylePreset(c.stylePreset);
-    if (c.size) setSize(c.size);
+    if (c.size) applyPresetSize(c.size);
     if (typeof c.guidance === 'number') setGuidance(c.guidance);
     if (c.seed) setSeed(c.seed);
   };
@@ -481,6 +589,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
   };
 
   const handleDeleteCard = async (card: GeneratedImageCard, alsoDeleteCloud: boolean) => {
+    if (!requireAdminDraw()) return;
     if (alsoDeleteCloud && (card.savedToDb || card.savedToBucket) && onDeleteSyncedImage) {
       try {
         await onDeleteSyncedImage(card);
@@ -497,6 +606,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
   };
 
   const handleClearLocalGallery = async () => {
+    if (!requireAdminDraw()) return;
     await clearGalleryImages();
     setCards([]);
     setLightboxCard(null);
@@ -518,6 +628,24 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
   return (
     <div className="flex-1 overflow-y-auto px-3 sm:px-5 py-4 sm:py-6">
       <div className="max-w-5xl mx-auto space-y-5">
+        {!isAdmin && (
+          <div className="rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50/70 dark:bg-blue-950/30 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-blue-900 dark:text-blue-200 min-w-0">
+              <Lock className="w-4 h-4 shrink-0" />
+              <span>当前处于游客只读模式：可浏览生图界面与参数配置，仅管理员登录后可点击绘制、删除或云端同步。</span>
+            </div>
+            {onOpenAuthModal && (
+              <button
+                type="button"
+                onClick={onOpenAuthModal}
+                className="h-7 px-2.5 rounded-lg wb-accent text-[11px] font-medium shrink-0"
+              >
+                管理员登录解锁
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Prompt & Negative Prompt & Settings Card */}
         <div className="rounded-xl border wb-border wb-panel p-3.5 sm:p-5 space-y-4">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5">
@@ -529,14 +657,25 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
               </div>
               <textarea
                 value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
+                readOnly={!isAdmin}
+                onClick={() => {
+                  if (!isAdmin) requireAdminDraw();
+                }}
+                onChange={(e) => {
+                  if (!isAdmin) return;
+                  setPrompt(e.target.value);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                     e.preventDefault();
                     handleGenerate();
                   }
                 }}
-                placeholder="描述你想要的画面，例如：清晨薄雾里的山间茶园，柔和的侧逆光，电影级光影质感"
+                placeholder={
+                  isAdmin
+                    ? '描述你想要的画面，例如：清晨薄雾里的山间茶园，柔和的侧逆光，电影级光影质感'
+                    : '当前为游客只读模式（请登录管理员后输入绘制提示词）'
+                }
                 className="w-full min-h-[104px] rounded-lg border wb-border wb-bg p-3 text-sm wb-ink placeholder:opacity-50 focus:outline-none"
               />
             </div>
@@ -547,9 +686,10 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
                 <label className="text-xs font-semibold wb-ink">负向提示词（Negative Prompt · 排除元素）</label>
                 <button
                   type="button"
-                  onClick={() =>
-                    setNegativePrompt((prev) => (prev ? `${prev}, ${NEGATIVE_PRESETS[0]}` : NEGATIVE_PRESETS[0]))
-                  }
+                  onClick={() => {
+                    if (!requireAdminDraw()) return;
+                    setNegativePrompt((prev) => (prev ? `${prev}, ${NEGATIVE_PRESETS[0]}` : NEGATIVE_PRESETS[0]));
+                  }}
                   className="text-[11px] wb-accent-text hover:underline whitespace-nowrap"
                 >
                   填入常用排除词
@@ -557,7 +697,14 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
               </div>
               <textarea
                 value={negativePrompt}
-                onChange={(e) => setNegativePrompt(e.target.value)}
+                readOnly={!isAdmin}
+                onClick={() => {
+                  if (!isAdmin) requireAdminDraw();
+                }}
+                onChange={(e) => {
+                  if (!isAdmin) return;
+                  setNegativePrompt(e.target.value);
+                }}
                 placeholder="输入不希望画面出现的元素（如：模糊, 水印, 文字, 多余手指, 畸形...）"
                 className="w-full min-h-[104px] rounded-lg border wb-border wb-bg p-3 text-sm wb-ink placeholder:opacity-50 focus:outline-none"
               />
@@ -700,8 +847,8 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
 
           {/* Settings Zone */}
           {showAdvanced && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 p-3 rounded-lg wb-bg border wb-border">
-              <label className="sm:col-span-2 flex flex-col gap-1 text-xs wb-muted">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 p-3 rounded-lg wb-bg border wb-border">
+              <label className="sm:col-span-2 lg:col-span-4 flex flex-col gap-1 text-xs wb-muted">
                 <span>绘图 AI 引擎与模型</span>
                 <select
                   value={modelId}
@@ -734,7 +881,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
                 </select>
               </label>
 
-              <label className="flex flex-col gap-1 text-xs wb-muted">
+              <label className="lg:col-span-2 flex flex-col gap-1 text-xs wb-muted">
                 <span>画面风格预设</span>
                 <select
                   value={stylePreset}
@@ -749,25 +896,83 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
                 </select>
               </label>
 
-              <label className="flex flex-col gap-1 text-xs wb-muted">
-                <span>画幅比例与分辨率</span>
-                <select
-                  value={size}
-                  disabled={!selectedMeta.supportsCustomSize}
-                  onChange={(e) => setSize(e.target.value)}
-                  className="h-10 px-2.5 rounded-lg border wb-border wb-panel text-xs sm:text-sm wb-ink disabled:opacity-50"
-                >
-                  {QUICK_SIZES.map((sz) => (
-                    <option key={sz.value} value={sz.value}>
-                      {sz.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <div className="sm:col-span-2 lg:col-span-6 flex flex-col gap-1 text-xs wb-muted">
+                <div className="flex items-center justify-between gap-2">
+                  <span>画幅预设与自由调节像素尺寸（256~2048 px）</span>
+                  {!selectedMeta.supportsCustomSize && (
+                    <span className="text-[11px] text-amber-600 dark:text-amber-400">固定 1024×1024</span>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center">
+                  <select
+                    value={isPresetSize ? `${parsedWidth}x${parsedHeight}` : '__custom__'}
+                    disabled={!selectedMeta.supportsCustomSize}
+                    onChange={(e) => applyPresetSize(e.target.value)}
+                    className="sm:col-span-5 h-10 px-2 rounded-lg border wb-border wb-panel text-xs wb-ink disabled:opacity-50"
+                  >
+                    {QUICK_SIZES.map((sz) => (
+                      <option key={sz.value} value={sz.value}>
+                        {sz.label}
+                      </option>
+                    ))}
+                    {!isPresetSize && (
+                      <option value="__custom__">自定义 ({parsedWidth}×{parsedHeight})</option>
+                    )}
+                  </select>
 
-              <label className="flex flex-col gap-1 text-xs wb-muted">
+                  <div className="sm:col-span-7 flex items-center gap-1.5">
+                    <label className="flex-1 min-w-0 flex items-center h-10 px-2 rounded-lg border wb-border wb-panel gap-1">
+                      <span className="text-[11px] wb-muted shrink-0">宽</span>
+                      <input
+                        type="number"
+                        min={256}
+                        max={2048}
+                        step={8}
+                        readOnly={!isAdmin || !selectedMeta.supportsCustomSize}
+                        value={widthText}
+                        onClick={() => {
+                          if (!isAdmin) requireAdminDraw();
+                        }}
+                        onChange={(e) => applyCustomWidthHeight(e.target.value, heightText)}
+                        onBlur={() => setWidthText(String(parsedWidth))}
+                        aria-label="自定义宽度像素"
+                        className="w-full min-w-0 bg-transparent text-xs font-mono wb-ink focus:outline-none text-center"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      disabled={!selectedMeta.supportsCustomSize}
+                      onClick={handleSwapDimensions}
+                      title="互换宽高（横竖屏切换）"
+                      className="w-8 h-10 rounded-lg border wb-border wb-panel flex items-center justify-center hover:opacity-80 shrink-0 disabled:opacity-40"
+                    >
+                      <ArrowLeftRight className="w-3.5 h-3.5" />
+                    </button>
+                    <label className="flex-1 min-w-0 flex items-center h-10 px-2 rounded-lg border wb-border wb-panel gap-1">
+                      <span className="text-[11px] wb-muted shrink-0">高</span>
+                      <input
+                        type="number"
+                        min={256}
+                        max={2048}
+                        step={8}
+                        readOnly={!isAdmin || !selectedMeta.supportsCustomSize}
+                        value={heightText}
+                        onClick={() => {
+                          if (!isAdmin) requireAdminDraw();
+                        }}
+                        onChange={(e) => applyCustomWidthHeight(widthText, e.target.value)}
+                        onBlur={() => setHeightText(String(parsedHeight))}
+                        aria-label="自定义高度像素"
+                        className="w-full min-w-0 bg-transparent text-xs font-mono wb-ink focus:outline-none text-center"
+                      />
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <label className="sm:col-span-1 lg:col-span-6 flex flex-col gap-1 text-xs wb-muted">
                 <span className="tabular-nums">
-                  {selectedMeta.supportsGuidance ? `步数 ${steps} · CFG ${guidance.toFixed(1)}` : `采样步数 Steps：${steps}`}
+                  {selectedMeta.supportsGuidance ? `采样步数 ${steps} · 引导系数 CFG ${guidance.toFixed(1)}` : `采样步数 Steps：${steps}`}
                 </span>
                 <div className="flex items-center gap-2 h-10">
                   <input
@@ -787,26 +992,36 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
                       step={0.5}
                       value={guidance}
                       onChange={(e) => setGuidance(Number(e.target.value))}
-                      className="w-14 h-9 px-1.5 rounded-lg border wb-border wb-panel text-xs font-mono wb-ink text-center"
+                      className="w-16 h-9 px-1.5 rounded-lg border wb-border wb-panel text-xs font-mono wb-ink text-center"
                       title="引导系数 CFG"
                     />
                   )}
                 </div>
               </label>
 
-              <div className="flex flex-col gap-1 text-xs wb-muted">
+              <div className="sm:col-span-1 lg:col-span-6 flex flex-col gap-1 text-xs wb-muted">
                 <span>随机种子 Seed（留空随机）</span>
                 <div className="flex gap-1.5">
                   <input
                     type="text"
                     value={seed}
-                    onChange={(e) => setSeed(e.target.value.replace(/[^\d]/g, ''))}
+                    readOnly={!isAdmin}
+                    onClick={() => {
+                      if (!isAdmin) requireAdminDraw();
+                    }}
+                    onChange={(e) => {
+                      if (!isAdmin) return;
+                      setSeed(e.target.value.replace(/[^\d]/g, ''));
+                    }}
                     placeholder="随机"
                     className="flex-1 min-w-0 h-10 px-2.5 rounded-lg border wb-border wb-panel text-xs font-mono wb-ink"
                   />
                   <button
                     type="button"
-                    onClick={() => setSeed(String(Math.floor(Math.random() * 99999999)))}
+                    onClick={() => {
+                      if (!requireAdminDraw()) return;
+                      setSeed(String(Math.floor(Math.random() * 99999999)));
+                    }}
                     className="w-10 h-10 rounded-lg border wb-border wb-panel flex items-center justify-center hover:opacity-80 shrink-0"
                     title="生成随机 Seed"
                   >
@@ -817,18 +1032,33 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
             </div>
           )}
 
+          {modelHintInfo && (
+            <div
+              className={`rounded-lg border px-3 py-2 text-xs flex items-start gap-2 ${
+                modelHintInfo.level === 'error'
+                  ? 'border-red-300 dark:border-red-900/70 bg-red-50/70 dark:bg-red-950/30 text-red-700 dark:text-red-300'
+                  : modelHintInfo.level === 'warn'
+                  ? 'border-amber-300 dark:border-amber-900/70 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
+                  : 'border-blue-200 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/20 text-blue-800 dark:text-blue-200'
+              }`}
+            >
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>{modelHintInfo.text}</span>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <button
               type="button"
               onClick={handleGenerate}
-              disabled={busy || !prompt.trim()}
+              disabled={isAdmin && (busy || !prompt.trim())}
               className="h-11 px-5 rounded-lg wb-accent text-sm font-medium inline-flex items-center gap-2 disabled:opacity-50 whitespace-nowrap"
             >
               <ImageIcon className="w-4 h-4" />
-              <span>{busy ? '正在高质量绘制…' : '立即生成图像'}</span>
+              <span>{busy ? '正在高质量绘制…' : isAdmin ? '立即生成图像' : '立即生成图像（需管理员）'}</span>
             </button>
             <p className="text-xs wb-muted leading-relaxed">
-              {selectedMeta.quotaSummary} · 支持 Ctrl+Enter 快捷生成
+              {selectedMeta.quotaSummary} · 当前尺寸 {parsedWidth}×{parsedHeight} · Ctrl+Enter 生成
             </p>
           </div>
         </div>
@@ -902,7 +1132,10 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
               ) : (
                 <button
                   type="button"
-                  onClick={() => setConfirmClearAll(true)}
+                  onClick={() => {
+                    if (!requireAdminDraw()) return;
+                    setConfirmClearAll(true);
+                  }}
                   className="h-8 px-2.5 rounded-lg border wb-border text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 inline-flex items-center gap-1 whitespace-nowrap"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -962,6 +1195,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
                           <button
                             type="button"
                             onClick={() => {
+                              if (!requireAdminDraw()) return;
                               if (isSynced) setDeleteConfirmId(confirmingDel ? null : c.id);
                               else handleDeleteCard(c, false);
                             }}
@@ -1058,6 +1292,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
                           <button
                             type="button"
                             onClick={() => {
+                              if (!requireAdminDraw()) return;
                               if (isSynced) setDeleteConfirmId(confirmingDel ? null : c.id);
                               else handleDeleteCard(c, false);
                             }}

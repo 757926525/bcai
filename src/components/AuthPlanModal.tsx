@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Check, KeyRound, Lock, LogOut, ShieldCheck, X } from 'lucide-react';
+import { Check, Eye, KeyRound, Lock, LogOut, ShieldCheck, X } from 'lucide-react';
 import { PublicConfig } from '../types';
 
 interface AuthPlanModalProps {
@@ -9,11 +9,8 @@ interface AuthPlanModalProps {
   selectedPlan: 'free' | 'cloudflare' | 'pro-api';
   onSelectPlan: (plan: 'free' | 'cloudflare' | 'pro-api') => void;
   isAdmin: boolean;
-  requireLoginGate?: boolean;
-  onToggleLoginGate?: (enabled: boolean, initialPassword?: string) => Promise<void>;
-  allowNonAdminCode?: boolean;
-  onToggleNonAdminCode?: (enabled: boolean) => Promise<void>;
-  onLockGateNow?: () => Promise<void> | void;
+  guestMode?: boolean;
+  onToggleGuestMode?: (enabled: boolean) => Promise<void>;
   onAdminLoggedIn: (token: string, hasPw: boolean) => void;
   onAdminLoggedOut: () => void;
   onPasswordUpdated: (msg: string) => void;
@@ -22,9 +19,9 @@ interface AuthPlanModalProps {
 const PLANS = [
   {
     id: 'free' as const,
-    name: '免费标准工作台',
-    audience: '默认开放 · 免登录直接编程与绘图',
-    price: '¥0 / 永久免费',
+    name: '管理员工作台（默认安全模式）',
+    audience: '仅管理员登录后可编程、绘图与操作',
+    price: '¥0 / 免费模型引擎',
     limits: [
       'Cloudflare Workers AI 每日 10,000 Neurons 免费额度',
       'Gemini 免费层 1M 上下文 + Groq / DeepSeek / OpenRouter / Cerebras 免费端点',
@@ -62,20 +59,15 @@ export const AuthPlanModal: React.FC<AuthPlanModalProps> = ({
   selectedPlan,
   onSelectPlan,
   isAdmin,
-  requireLoginGate = false,
-  onToggleLoginGate,
-  allowNonAdminCode = true,
-  onToggleNonAdminCode,
-  onLockGateNow,
+  guestMode = false,
+  onToggleGuestMode,
   onAdminLoggedIn,
   onAdminLoggedOut,
   onPasswordUpdated,
 }) => {
   const [pwInput, setPwInput] = useState('');
   const [newAdminPw, setNewAdminPw] = useState('');
-  const [gateInitPw, setGateInitPw] = useState('');
-  const [togglingGate, setTogglingGate] = useState(false);
-  const [togglingNonAdminCode, setTogglingNonAdminCode] = useState(false);
+  const [togglingGuest, setTogglingGuest] = useState(false);
   const [loading, setLoading] = useState(false);
   const [savingPw, setSavingPw] = useState(false);
   const [err, setErr] = useState('');
@@ -159,7 +151,7 @@ export const AuthPlanModal: React.FC<AuthPlanModalProps> = ({
               管理员登录与工作台权限管理
             </h2>
             <p className="text-xs wb-muted mt-0.5">
-              普通使用默认免登录；管理员登录后解锁外接 API、数据库与存储桶、历史同步、仓库协同与连接器管理
+              全站默认仅管理员登录后可使用全部功能；可在此登录管理员、更改密码，或开启「游客模式」允许访客只读浏览界面
             </p>
           </div>
           <button
@@ -254,113 +246,41 @@ export const AuthPlanModal: React.FC<AuthPlanModalProps> = ({
                 {err && <p className="text-xs text-red-600 dark:text-red-400">{err}</p>}
               </form>
 
-              {onToggleLoginGate && (
-                <div className="pt-3 border-t border-emerald-200/70 dark:border-emerald-900/60 space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-xs wb-ink space-y-0.5">
-                      <div className="font-semibold flex items-center gap-1.5">
-                        <Lock className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                        <span>普通用户免登录使用权限开关（无需后台变量）</span>
-                      </div>
-                      <div className="wb-muted">
-                        {!requireLoginGate
-                          ? '已打开：普通用户可免登录使用编程与绘图'
-                          : '已关闭：仅管理员登录后可使用全部功能'}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {requireLoginGate && onLockGateNow && (
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await onLockGateNow();
-                            onClose();
-                          }}
-                          className="h-8 px-2.5 rounded-lg border border-amber-400/60 bg-amber-500/15 text-xs font-medium text-amber-800 dark:text-amber-300"
-                        >
-                          立即锁屏
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        disabled={togglingGate}
-                        onClick={async () => {
-                          setErr('');
-                          setMsg('');
-                          if (!requireLoginGate && !publicConfig?.hasAdminPassword && gateInitPw.trim().length < 4) {
-                            setErr('请先设置至少 4 位管理员密码后再关闭普通用户使用权限');
-                            return;
-                          }
-                          setTogglingGate(true);
-                          try {
-                            await onToggleLoginGate(
-                              !requireLoginGate,
-                              !requireLoginGate && gateInitPw.trim() ? gateInitPw.trim() : undefined
-                            );
-                            setGateInitPw('');
-                          } catch (error: any) {
-                            setErr(error?.message || '切换权限失败');
-                          } finally {
-                            setTogglingGate(false);
-                          }
-                        }}
-                        className={`h-8 px-3 rounded-lg border text-xs font-medium ${
-                          !requireLoginGate
-                            ? 'bg-emerald-600 border-emerald-600 text-white'
-                            : 'bg-amber-600 border-amber-600 text-white'
-                        } disabled:opacity-50`}
-                      >
-                        {togglingGate ? '切换中...' : !requireLoginGate ? '已打开 · 点击关闭' : '已关闭 · 点击打开'}
-                      </button>
-                    </div>
-                  </div>
-                  {!requireLoginGate && !publicConfig?.hasAdminPassword && (
-                    <input
-                      type="password"
-                      value={gateInitPw}
-                      onChange={(e) => setGateInitPw(e.target.value)}
-                      placeholder="无需后台变量：直接设置 >=4 位管理员密码"
-                      className="w-full h-9 px-3 rounded-lg border wb-border wb-panel text-xs wb-ink focus:outline-none"
-                    />
-                  )}
-                </div>
-              )}
-
-              {onToggleNonAdminCode && (
+              {onToggleGuestMode && (
                 <div className="pt-3 border-t border-emerald-200/70 dark:border-emerald-900/60 flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-xs wb-ink space-y-0.5">
-                    <div className="font-semibold">非管理员可使用编程功能开关</div>
+                  <div className="text-xs wb-ink space-y-0.5 flex-1 min-w-0">
+                    <div className="font-semibold flex items-center gap-1.5">
+                      <Eye className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                      <span>游客模式开关（免登录查看界面 · 不可操作）</span>
+                    </div>
                     <div className="wb-muted">
-                      {allowNonAdminCode
-                        ? '已开启：普通访客可正常使用 AI 编程区与对话区'
-                        : '已关闭：未登录访客无法使用 AI 编程区（仅可使用普通对话/绘图）'}
+                      {guestMode
+                        ? '已开启：未登录访客可查看主界面与操作界面，但除管理员外任何人不能执行任何操作'
+                        : '已关闭：未登录访客直接被登录界面拦截，仅管理员登录后可使用'}
                     </div>
                   </div>
                   <button
                     type="button"
-                    disabled={togglingNonAdminCode}
+                    disabled={togglingGuest}
                     onClick={async () => {
                       setErr('');
-                      setTogglingNonAdminCode(true);
+                      setMsg('');
+                      setTogglingGuest(true);
                       try {
-                        await onToggleNonAdminCode(!allowNonAdminCode);
+                        await onToggleGuestMode(!guestMode);
                       } catch (error: any) {
-                        setErr(error?.message || '切换非管理员编程权限失败');
+                        setErr(error?.message || '切换游客模式失败');
                       } finally {
-                        setTogglingNonAdminCode(false);
+                        setTogglingGuest(false);
                       }
                     }}
-                    className={`h-8 px-3 rounded-lg border text-xs font-medium ${
-                      allowNonAdminCode
+                    className={`h-8 px-3 rounded-lg border text-xs font-medium shrink-0 ${
+                      guestMode
                         ? 'bg-emerald-600 border-emerald-600 text-white'
-                        : 'bg-amber-600 border-amber-600 text-white'
+                        : 'bg-slate-700 border-slate-700 text-white dark:bg-slate-600 dark:border-slate-600'
                     } disabled:opacity-50`}
                   >
-                    {togglingNonAdminCode
-                      ? '切换中...'
-                      : allowNonAdminCode
-                      ? '已允许 · 点击禁用'
-                      : '已禁止 · 点击允许'}
+                    {togglingGuest ? '切换中...' : guestMode ? '已开启 · 点击关闭' : '已关闭 · 点击开启'}
                   </button>
                 </div>
               )}

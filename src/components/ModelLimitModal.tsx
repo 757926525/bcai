@@ -22,11 +22,12 @@ interface ModelLimitModalProps {
 }
 
 const CATEGORY_BADGES: Record<ModelLimitAlert['category'], { label: string; cls: string }> = {
-  rate_limit: { label: '速率 / 配额限流 (429)', cls: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30' },
+  rate_limit: { label: '速率 / 免费限流', cls: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30' },
   quota_exhausted: { label: '额度不足 / 付费限制', cls: 'bg-red-500/15 text-red-700 dark:text-red-300 border-red-500/30' },
+  unsupported_model: { label: '模型不支持该功能', cls: 'bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-500/30' },
   max_tokens: { label: '输出长度达上限', cls: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30' },
   context_length: { label: '上下文窗口超限', cls: 'bg-orange-500/15 text-orange-700 dark:text-orange-300 border-orange-500/30' },
-  safety_filter: { label: '安全 / 策略截断', cls: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30' },
+  safety_filter: { label: '安全 / 内容审核拦截', cls: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30' },
   overloaded: { label: '上游高负载 / 超时', cls: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30' },
   missing_credentials: { label: '缺少 Key / 鉴权受限', cls: 'bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/30' },
   stream_interrupted: { label: '流式传输中断', cls: 'bg-red-500/15 text-red-700 dark:text-red-300 border-red-500/30' },
@@ -46,7 +47,11 @@ export const ModelLimitModal: React.FC<ModelLimitModalProps> = ({
   if (!alert) return null;
 
   const badge = CATEGORY_BADGES[alert.category] || CATEGORY_BADGES.unknown;
-  const isDanger = alert.category === 'quota_exhausted' || alert.category === 'safety_filter' || alert.category === 'stream_interrupted';
+  const isDanger =
+    alert.category === 'quota_exhausted' ||
+    alert.category === 'unsupported_model' ||
+    alert.category === 'safety_filter' ||
+    alert.category === 'stream_interrupted';
 
   return (
     <div

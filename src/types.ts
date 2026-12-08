@@ -258,8 +258,7 @@ export interface PublicConfig {
   isAdmin: boolean;
   hasAdminPassword: boolean;
   usingEnvPassword: boolean;
-  requireLoginGate?: boolean;
-  allowNonAdminCode?: boolean;
+  guestMode?: boolean;
   defaultTargetRepoUrl: string;
   appUrl: string;
   envProviders: {

@@ -77,7 +77,6 @@ interface ChatWorkspaceProps {
   topInfoExpanded: boolean;
   onCopyConversation: () => void;
   isAdmin: boolean;
-  allowNonAdminCode: boolean;
   codingFeatures: CodingFeaturesConfig;
   isMobileLayout: boolean;
   connectors?: ConnectorItem[];
@@ -127,7 +126,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   topInfoExpanded,
   onCopyConversation,
   isAdmin,
-  allowNonAdminCode,
   codingFeatures,
   isMobileLayout,
   connectors = [],
@@ -192,8 +190,15 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const touchStartYRef = useRef<number | null>(null);
 
-  const codeLockedForNonAdmin = conversation.mode === 'code' && !allowNonAdminCode && !isAdmin;
+  const readOnlyGuest = !isAdmin;
   const effectiveRepoConnected = Boolean(conversation.repoFullName || repoConnected);
+
+  const requireAdminOp = (tip = '当前为游客只读模式，仅管理员登录后可操作'): boolean => {
+    if (isAdmin) return true;
+    onShowToast(tip);
+    onOpenAuthModal?.();
+    return false;
+  };
 
   useEffect(() => {
     saveLocalJson(LS_SCRATCHPAD, scratchpad);
@@ -503,10 +508,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   };
 
   const handleSubmit = async () => {
-    if (codeLockedForNonAdmin) {
-      onOpenAuthModal?.();
-      return;
-    }
+    if (!requireAdminOp()) return;
     if (isStreaming) {
       onStopStream();
       return;
@@ -824,7 +826,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       {onDisconnectConvRepo && (
                         <button
                           type="button"
-                          onClick={onDisconnectConvRepo}
+                          onClick={() => {
+                            if (!requireAdminOp()) return;
+                            onDisconnectConvRepo();
+                          }}
                           className="h-7 px-2 rounded border wb-border wb-panel text-[11px] text-red-600 dark:text-red-400 hover:opacity-80 inline-flex items-center gap-1"
                           title="断开当前对话关联的仓库"
                         >
@@ -960,7 +965,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  onClick={onCopyConversation}
+                  onClick={() => {
+                    if (!requireAdminOp()) return;
+                    onCopyConversation();
+                  }}
                   disabled={conversation.messages.length === 0}
                   className="h-7 px-2.5 rounded border wb-border wb-panel wb-ink hover:opacity-80 inline-flex items-center gap-1 disabled:opacity-40"
                   title="一键复制当前完整对话记录"
@@ -970,7 +978,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={onTogglePauseSession}
+                  onClick={() => {
+                    if (!requireAdminOp()) return;
+                    onTogglePauseSession();
+                  }}
                   className={`h-7 px-2.5 rounded border inline-flex items-center gap-1 ${
                     conversation.status === 'paused' || isStreaming
                       ? 'border-amber-400 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
@@ -1007,48 +1018,21 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         className="flex-1 overflow-y-auto px-3 sm:px-4 py-3 sm:py-5 min-w-0"
       >
         <div ref={contentListRef} className="max-w-3xl mx-auto space-y-5 min-w-0">
-          {codeLockedForNonAdmin && (
-            <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-4 space-y-3">
-              <div className="flex items-start gap-2.5">
-                <Lock className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                <div className="space-y-1 text-xs">
-                  <div className="text-sm font-semibold text-amber-900 dark:text-amber-200">
-                    管理员已关闭「非管理员可使用编程功能」开关
-                  </div>
-                  <p className="text-amber-800 dark:text-amber-300 leading-relaxed">
-                    当前身份为非管理员访客，AI 编程区已被锁定。请先在右上角登录管理员账号解锁编程功能，或先使用「普通对话」与「AI 绘图」模式。
-                  </p>
-                </div>
+          {readOnlyGuest && (
+            <div className="rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50/70 dark:bg-blue-950/30 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-blue-900 dark:text-blue-200 min-w-0">
+                <Lock className="w-4 h-4 shrink-0" />
+                <span>当前为游客浏览模式：可查看全部工作台界面与操作面板，仅管理员登录后可执行对话、编程与推送操作。</span>
               </div>
-              <div className="flex flex-wrap gap-2 pl-7">
-                {onOpenAuthModal && (
-                  <button
-                    type="button"
-                    onClick={onOpenAuthModal}
-                    className="h-8 px-3 rounded-lg wb-accent text-xs font-medium"
-                  >
-                    管理员登录解锁
-                  </button>
-                )}
-                {onSwitchToChatMode && (
-                  <button
-                    type="button"
-                    onClick={onSwitchToChatMode}
-                    className="h-8 px-3 rounded-lg border wb-border wb-panel text-xs wb-ink"
-                  >
-                    切换至普通对话
-                  </button>
-                )}
-                {onOpenImageTab && (
-                  <button
-                    type="button"
-                    onClick={onOpenImageTab}
-                    className="h-8 px-3 rounded-lg border wb-border wb-panel text-xs wb-ink"
-                  >
-                    前往 AI 绘图区
-                  </button>
-                )}
-              </div>
+              {onOpenAuthModal && (
+                <button
+                  type="button"
+                  onClick={onOpenAuthModal}
+                  className="h-7 px-2.5 rounded-lg wb-accent text-[11px] font-medium shrink-0"
+                >
+                  管理员登录解锁
+                </button>
+              )}
             </div>
           )}
 
@@ -1088,8 +1072,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   <button
                     key={idx}
                     type="button"
-                    disabled={conversation.status === 'paused' || codeLockedForNonAdmin}
-                    onClick={() => onSend(s)}
+                    disabled={conversation.status === 'paused'}
+                    onClick={() => {
+                      if (!requireAdminOp()) return;
+                      onSend(s);
+                    }}
                     className="text-left px-3.5 sm:px-4 py-3 rounded-xl border wb-border wb-panel hover:border-blue-500 text-xs sm:text-sm wb-ink transition-colors disabled:opacity-50"
                   >
                     {s}
@@ -1271,7 +1258,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                           <div className="flex flex-wrap items-center gap-1.5">
                             <button
                               type="button"
-                              onClick={() => handleDownloadMessageZip(m)}
+                              onClick={() => {
+                                if (!requireAdminOp()) return;
+                                void handleDownloadMessageZip(m);
+                              }}
                               className="h-7 px-2.5 rounded-lg border wb-border wb-panel text-[11px] font-medium wb-ink hover:opacity-80 inline-flex items-center gap-1"
                             >
                               <Download className="w-3 h-3 wb-accent-text" />
@@ -1279,7 +1269,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                             </button>
                             <button
                               type="button"
-                              onClick={() => void handleDownloadDeployBundle(blocks)}
+                              onClick={() => {
+                                if (!requireAdminOp()) return;
+                                void handleDownloadDeployBundle(blocks);
+                              }}
                               className="h-7 px-2.5 rounded-lg border wb-border wb-panel text-[11px] font-medium wb-ink hover:opacity-80 inline-flex items-center gap-1"
                             >
                               <Rocket className="w-3 h-3 text-blue-600 dark:text-blue-400" />
@@ -1595,8 +1588,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               ref={textareaRef}
               rows={1}
               value={input}
-              disabled={conversation.status === 'paused' || codeLockedForNonAdmin}
+              readOnly={readOnlyGuest || conversation.status === 'paused'}
+              onClick={() => {
+                if (readOnlyGuest) requireAdminOp();
+              }}
               onChange={(e) => {
+                if (readOnlyGuest) return;
                 setInput(e.target.value);
                 adjustHeight();
               }}
@@ -1607,8 +1604,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 }
               }}
               placeholder={
-                codeLockedForNonAdmin
-                  ? '管理员已关闭非管理员编程权限，请先登录管理员或切换模式'
+                readOnlyGuest
+                  ? '当前为游客浏览模式（仅查看），请先登录管理员后输入与发送…'
                   : conversation.status === 'paused'
                   ? '当前会话已暂停，请点击右上角恢复会话继续对话'
                   : isMobileLayout
@@ -1620,7 +1617,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             <button
               type="button"
               onClick={handleSubmit}
-              disabled={codeLockedForNonAdmin || (!isStreaming && ((!input.trim() && attachments.length === 0) || conversation.status === 'paused'))}
+              disabled={!readOnlyGuest && !isStreaming && ((!input.trim() && attachments.length === 0) || conversation.status === 'paused')}
               className={`h-10 px-3.5 sm:px-4 rounded-lg text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
                 isStreaming
                   ? 'bg-amber-600 hover:bg-amber-700 text-white'
@@ -1750,7 +1747,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               {/* 1-Click Push Button Placed Immediately to the Left of Upload Button */}
               <button
                 type="button"
-                onClick={() => setPushMenuOpen((v) => !v)}
+                onClick={() => {
+                  if (!requireAdminOp()) return;
+                  setPushMenuOpen((v) => !v);
+                }}
                 className={`h-9 px-2.5 sm:px-3 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
                   pushMenuOpen ? 'border-blue-600 wb-tint wb-accent-text' : 'wb-border wb-panel wb-ink hover:opacity-80'
                 }`}
@@ -1762,7 +1762,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
               <button
                 type="button"
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => {
+                  if (!requireAdminOp()) return;
+                  fileInputRef.current?.click();
+                }}
                 className="h-9 px-2.5 sm:px-3 rounded-lg border wb-border wb-panel text-xs font-medium wb-ink hover:opacity-80 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <Upload className="w-3.5 h-3.5 wb-accent-text" />
@@ -1772,6 +1775,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  if (!requireAdminOp()) return;
                   setTrayTab('downloads');
                   setTrayOpen((prev) => (prev && trayTab === 'downloads' ? false : true));
                 }}
@@ -1785,7 +1789,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
               <button
                 type="button"
-                onClick={onCopyConversation}
+                onClick={() => {
+                  if (!requireAdminOp()) return;
+                  onCopyConversation();
+                }}
                 disabled={conversation.messages.length === 0}
                 className="h-9 px-2.5 sm:px-3 rounded-lg border wb-border wb-panel text-xs font-medium wb-ink hover:opacity-80 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40"
                 title="一键复制当前完整对话"
