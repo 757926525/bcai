@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
-import { Check, Copy, Database, Download, Eye, FileCode2, GitBranch, Plug, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Check, ChevronDown, ChevronRight, Copy, Database, Download, Eye, FileCode2, GitBranch, Plug, X } from 'lucide-react';
 import { LANG_EXT_MAP, parseMarkdownSegments } from '../utils/codeBlocks';
 
 interface MarkdownRendererProps {
   content: string;
   isStreamingMessage?: boolean;
+  autoCollapseCode?: boolean;
   siblingBlocks?: Array<{ lang: string; filename?: string; code: string }>;
   onSaveCodeToDb?: (code: string, lang: string, filename?: string) => void;
   onSendCodeToRepo?: (code: string, lang: string, filename?: string) => void;
@@ -34,7 +35,6 @@ function assembleHtmlPreviewDoc(
   const usedCss = new Set<number>();
   const usedJs = new Set<number>();
 
-  // Replace matching <link rel="stylesheet" href="..."> with inline <style>
   doc = doc.replace(/<link\b[^>]*href=["']([^"']+)["'][^>]*>/gi, (full, href: string) => {
     if (/^https?:\/\//i.test(href)) return full;
     const base = href.split('/').pop()?.split('?')[0]?.toLowerCase() || '';
@@ -50,7 +50,6 @@ function assembleHtmlPreviewDoc(
     return full;
   });
 
-  // Replace matching <script src="..."></script> with inline <script>
   doc = doc.replace(/<script\b[^>]*src=["']([^"']+)["'][^>]*>\s*<\/script>/gi, (full, src: string) => {
     if (/^https?:\/\//i.test(src)) return full;
     const base = src.split('/').pop()?.split('?')[0]?.toLowerCase() || '';
@@ -66,7 +65,6 @@ function assembleHtmlPreviewDoc(
     return full;
   });
 
-  // Fallback: if HTML mentions no inline <style> and there is a single CSS sibling block (like styles.css), append before </head>
   const remainingCss = cssBlocks.filter((_, i) => !usedCss.has(i));
   if (remainingCss.length > 0 && !/<link\b[^>]*href=["'](?!https?:\/\/)/i.test(doc)) {
     const extraStyles = remainingCss.map((b) => `<style>\n${b.code}\n</style>`).join('\n');
@@ -136,6 +134,7 @@ const CodeBlock: React.FC<{
   code: string;
   closed: boolean;
   isStreamingMessage?: boolean;
+  autoCollapseCode?: boolean;
   onSaveCodeToDb?: (code: string, lang: string, filename?: string) => void;
   onSendCodeToRepo?: (code: string, lang: string, filename?: string) => void;
   onSaveCodeToConnector?: (code: string, lang: string, filename?: string) => void;
@@ -147,6 +146,7 @@ const CodeBlock: React.FC<{
   code,
   closed,
   isStreamingMessage,
+  autoCollapseCode = false,
   onSaveCodeToDb,
   onSendCodeToRepo,
   onSaveCodeToConnector,
@@ -154,9 +154,25 @@ const CodeBlock: React.FC<{
   repoConnected,
 }) => {
   const [copied, setCopied] = useState(false);
+  const manualToggleRef = useRef(false);
+  const [collapsed, setCollapsed] = useState<boolean>(() => Boolean(autoCollapseCode && closed));
+
+  useEffect(() => {
+    if (manualToggleRef.current) return;
+    if (autoCollapseCode && closed) {
+      setCollapsed(true);
+    } else if (!autoCollapseCode) {
+      setCollapsed(false);
+    }
+  }, [autoCollapseCode, closed]);
 
   const lineCount = code ? code.split('\n').length : 0;
   const isHtml = lang.toLowerCase() === 'html' || lang.toLowerCase() === 'htm' || Boolean(filename?.endsWith('.html'));
+
+  const handleToggleCollapse = () => {
+    manualToggleRef.current = true;
+    setCollapsed((v) => !v);
+  };
 
   const handleCopy = () => {
     navigator.clipboard?.writeText(code).then(() => {
@@ -178,9 +194,15 @@ const CodeBlock: React.FC<{
   };
 
   return (
-    <div className="my-3 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden bg-slate-50 dark:bg-slate-900/90">
+    <div className="my-2.5 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden bg-slate-50 dark:bg-slate-900/90">
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-900 text-xs text-slate-600 dark:text-slate-400">
-        <div className="flex flex-wrap items-center gap-2 min-w-0">
+        <button
+          type="button"
+          onClick={handleToggleCollapse}
+          className="flex flex-wrap items-center gap-1.5 min-w-0 text-left hover:opacity-80"
+          title={collapsed ? '点击展开完整代码' : '点击收拢代码块'}
+        >
+          {collapsed ? <ChevronRight className="w-3.5 h-3.5 shrink-0" /> : <ChevronDown className="w-3.5 h-3.5 shrink-0" />}
           <span
             className={`w-2 h-2 rounded-full shrink-0 ${
               closed
@@ -208,9 +230,21 @@ const CodeBlock: React.FC<{
               {isStreamingMessage ? '编写中…' : '未闭合'}
             </span>
           )}
-        </div>
+          {collapsed && (
+            <span className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium">
+              · 已写好并自动收拢
+            </span>
+          )}
+        </button>
 
         <div className="flex flex-wrap items-center justify-end gap-1">
+          <button
+            type="button"
+            onClick={handleToggleCollapse}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 transition-colors whitespace-nowrap shrink-0"
+          >
+            {collapsed ? '展开代码' : '收起'}
+          </button>
           {isHtml && onPreviewHtml && (
             <button
               type="button"
@@ -238,10 +272,10 @@ const CodeBlock: React.FC<{
               type="button"
               onClick={() => onSendCodeToRepo(code, lang, filename)}
               className="inline-flex items-center gap-1 px-2 py-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 transition-colors whitespace-nowrap shrink-0"
-              title="发送到仓库编辑区以提交推送"
+              title="确认后直接保存到已连接的仓库分支"
             >
               <GitBranch className="w-3.5 h-3.5" />
-              <span>推送到仓库</span>
+              <span>保存到仓库</span>
             </button>
           )}
           {onSaveCodeToConnector && (
@@ -274,9 +308,12 @@ const CodeBlock: React.FC<{
           </button>
         </div>
       </div>
-      <pre className="p-3.5 overflow-x-auto text-[13px] leading-relaxed font-mono text-slate-800 dark:text-slate-200">
-        <code>{code}</code>
-      </pre>
+
+      {!collapsed && (
+        <pre className="p-3.5 overflow-x-auto text-[13px] leading-relaxed font-mono text-slate-800 dark:text-slate-200">
+          <code>{code}</code>
+        </pre>
+      )}
     </div>
   );
 };
@@ -284,6 +321,7 @@ const CodeBlock: React.FC<{
 export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
   content,
   isStreamingMessage,
+  autoCollapseCode = false,
   siblingBlocks,
   onSaveCodeToDb,
   onSendCodeToRepo,
@@ -301,7 +339,8 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
     );
   }
 
-  const segments = parseMarkdownSegments(content);
+  const cleanContent = content.replace(/\[WAITING_PLAN_CONFIRM\]/g, '').trimEnd();
+  const segments = parseMarkdownSegments(cleanContent);
 
   return (
     <>
@@ -336,6 +375,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
                 code={seg.code}
                 closed={seg.closed}
                 isStreamingMessage={isStreamingMessage}
+                autoCollapseCode={autoCollapseCode}
                 onSaveCodeToDb={onSaveCodeToDb}
                 onSendCodeToRepo={onSendCodeToRepo}
                 onSaveCodeToConnector={onSaveCodeToConnector}
@@ -350,7 +390,6 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
             );
           }
 
-          // Render structured text lines
           const lines = seg.text.split('\n');
           return (
             <div key={idx} className="space-y-1.5">
@@ -394,7 +433,6 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
         })}
       </div>
 
-      {/* Sandboxed HTML Live Preview Modal */}
       {previewHtml && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-2 sm:p-4">
           <div className="w-full max-w-4xl h-[82vh] flex flex-col rounded-xl border wb-border wb-panel shadow-2xl overflow-hidden">

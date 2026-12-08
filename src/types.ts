@@ -114,6 +114,25 @@ export interface ChatMessage {
   completedCleanly?: boolean;
 }
 
+export interface RepoInspectionSummary {
+  repoFullName: string;
+  branch: string;
+  fileCount: number;
+  frameworks: string[];
+  topDirs: string[];
+  keyFiles: string[];
+  manifestSummary?: string;
+  inspectedAt: string;
+}
+
+export interface CodingFeaturesConfig {
+  preWritePlanAsk: boolean;
+  autoCollapseCode: boolean;
+  changeReport: boolean;
+  inspectRepoOnConnect: boolean;
+  confirmBeforeRepoSave: boolean;
+}
+
 export interface Conversation {
   id: string;
   title: string;
@@ -122,6 +141,9 @@ export interface Conversation {
   providerId: string;
   repoFullName?: string;
   repoBranch?: string;
+  repoProvider?: GitProviderType;
+  repoHostUrl?: string;
+  repoInspection?: RepoInspectionSummary;
   attachedFilePath?: string;
   attachedFileContent?: string;
   status: 'active' | 'paused';
@@ -155,7 +177,14 @@ export interface GeneratedImageCard {
 
 export type StorageLocationType = 'd1' | 'bucket' | 'local';
 
-export type DbProviderType = 'd1-http' | 'turso' | 'supabase' | 'neon' | 'upstash';
+export type DbProviderType =
+  | 'd1-http'
+  | 'turso'
+  | 'supabase'
+  | 'neon'
+  | 'planetscale'
+  | 'tidb'
+  | 'upstash';
 
 export type S3AddressingStyle = 'path' | 'virtual';
 
@@ -193,6 +222,12 @@ export interface BucketStatusInfo {
   bucketName?: string;
   itemCount?: number;
   error?: string;
+  configSummary?: {
+    endpoint?: string;
+    region?: string;
+    bucket?: string;
+    addressingStyle?: S3AddressingStyle;
+  };
 }
 
 export interface DbStatusInfo {
@@ -203,6 +238,13 @@ export interface DbStatusInfo {
   label: string;
   itemCount?: number;
   error?: string;
+  configSummary?: {
+    provider?: string;
+    endpointOrHost?: string;
+    database?: string;
+    accountId?: string;
+    databaseId?: string;
+  };
 }
 
 export interface SyncStatusInfo {
@@ -217,6 +259,7 @@ export interface PublicConfig {
   hasAdminPassword: boolean;
   usingEnvPassword: boolean;
   requireLoginGate?: boolean;
+  allowNonAdminCode?: boolean;
   defaultTargetRepoUrl: string;
   appUrl: string;
   envProviders: {

@@ -38,6 +38,7 @@ export interface CFEnv {
   BUCKET?: R2Bucket;
   ACCESS_PASSWORD?: string;
   REQUIRE_LOGIN_GATE?: string;
+  ALLOW_NON_ADMIN_CODE?: string;
   GEMINI_API_KEY?: string;
   CF_ACCOUNT_ID?: string;
   CF_API_TOKEN?: string;
@@ -48,6 +49,15 @@ export interface CFEnv {
   SUPABASE_URL?: string;
   SUPABASE_KEY?: string;
   NEON_CONNECTION_STRING?: string;
+  PLANETSCALE_HOST?: string;
+  PLANETSCALE_USERNAME?: string;
+  PLANETSCALE_PASSWORD?: string;
+  PLANETSCALE_DATABASE_URL?: string;
+  TIDB_DATABASE_URL?: string;
+  TIDB_HOST?: string;
+  TIDB_USERNAME?: string;
+  TIDB_PASSWORD?: string;
+  TIDB_DATABASE?: string;
   UPSTASH_REDIS_REST_URL?: string;
   UPSTASH_REDIS_REST_TOKEN?: string;
   S3_ENDPOINT?: string;

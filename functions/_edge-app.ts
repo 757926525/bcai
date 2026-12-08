@@ -8,6 +8,7 @@ import {
 } from './_crypto-s3';
 import {
   type ExternalDbConfig,
+  type ExternalDbProvider,
   dbProviderLabel,
   deleteExternalDbAsset,
   deleteExternalDbAssetByBucketKey,
@@ -130,6 +131,31 @@ function getEdgeExternalDbConfig(env: CFEnv): ExternalDbConfig | null {
       neonConnectionString: env.NEON_CONNECTION_STRING,
     };
   }
+  if (
+    env.PLANETSCALE_DATABASE_URL ||
+    (env.PLANETSCALE_HOST && env.PLANETSCALE_USERNAME && env.PLANETSCALE_PASSWORD)
+  ) {
+    return {
+      provider: 'planetscale',
+      planetscaleUrl: env.PLANETSCALE_DATABASE_URL,
+      planetscaleHost: env.PLANETSCALE_HOST,
+      planetscaleUsername: env.PLANETSCALE_USERNAME,
+      planetscalePassword: env.PLANETSCALE_PASSWORD,
+    };
+  }
+  if (
+    env.TIDB_DATABASE_URL ||
+    (env.TIDB_HOST && env.TIDB_USERNAME && env.TIDB_PASSWORD)
+  ) {
+    return {
+      provider: 'tidb',
+      tidbUrl: env.TIDB_DATABASE_URL,
+      tidbHost: env.TIDB_HOST,
+      tidbUsername: env.TIDB_USERNAME,
+      tidbPassword: env.TIDB_PASSWORD,
+      tidbDatabase: env.TIDB_DATABASE || 'test',
+    };
+  }
   if (env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN) {
     return {
       provider: 'upstash',
@@ -138,6 +164,35 @@ function getEdgeExternalDbConfig(env: CFEnv): ExternalDbConfig | null {
     };
   }
   return null;
+}
+
+function buildEdgeSafeDbSummary(cfg: ExternalDbConfig) {
+  let endpointOrHost = '';
+  try {
+    if (cfg.neonConnectionString) {
+      endpointOrHost = new URL(cfg.neonConnectionString.replace(/^postgres(ql)?:\/\//i, 'https://')).hostname;
+    } else if (cfg.planetscaleUrl) {
+      endpointOrHost = new URL(cfg.planetscaleUrl).hostname;
+    } else if (cfg.tidbUrl) {
+      endpointOrHost = new URL(cfg.tidbUrl.replace(/^mysql:\/\//i, 'https://')).hostname;
+    }
+  } catch {
+    // ignore
+  }
+  return {
+    provider: cfg.provider,
+    endpointOrHost:
+      cfg.tursoUrl ||
+      cfg.supabaseUrl ||
+      cfg.planetscaleHost ||
+      cfg.tidbHost ||
+      cfg.upstashUrl ||
+      endpointOrHost ||
+      undefined,
+    database: cfg.tidbDatabase || undefined,
+    accountId: cfg.accountId || undefined,
+    databaseId: cfg.databaseId || undefined,
+  };
 }
 
 async function ensureD1Schema(env: CFEnv): Promise<void> {
@@ -273,6 +328,42 @@ async function getEdgeLoginGate(env: CFEnv): Promise<boolean> {
   if (v === '1' || v === 'true') return true;
   if (v === '0' || v === 'false') return false;
   return (env.REQUIRE_LOGIN_GATE || '').toLowerCase() === 'true';
+}
+
+async function getEdgeAllowNonAdminCode(env: CFEnv): Promise<boolean> {
+  const v = await getD1Setting(env, 'allow_non_admin_code');
+  if (v === '0' || v === 'false') return false;
+  if (v === '1' || v === 'true') return true;
+  if ((env.ALLOW_NON_ADMIN_CODE || '').toLowerCase() === 'false') return false;
+  return true;
+}
+
+async function resolveEdgeExternalDbConfig(env: CFEnv): Promise<ExternalDbConfig | null> {
+  const fromEnv = getEdgeExternalDbConfig(env);
+  if (fromEnv) return fromEnv;
+  const raw = await getD1Setting(env, 'ext_db_config');
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as ExternalDbConfig;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveEdgeS3Config(env: CFEnv): Promise<S3Config | null> {
+  const fromEnv = getS3ConfigFromEnv(env);
+  if (fromEnv) return fromEnv;
+  const raw = await getD1Setting(env, 'ext_bucket_config');
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as S3Config;
+    if (parsed?.endpoint && parsed?.bucket && parsed?.accessKeyId && parsed?.secretAccessKey) {
+      return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
 }
 
 function getEdgeSecretSeed(env: CFEnv): string {
@@ -414,7 +505,9 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
     const isAdmin = await isEdgeAdmin(request, env);
     const savedHash = await getEdgeAdminPasswordHash(env);
     const requireLoginGate = await getEdgeLoginGate(env);
-    const extDb = getEdgeExternalDbConfig(env);
+    const allowNonAdminCode = await getEdgeAllowNonAdminCode(env);
+    const extDb = await resolveEdgeExternalDbConfig(env);
+    const s3Cfg = await resolveEdgeS3Config(env);
     const ghOAuth = await resolveEdgeGitOAuthCredentials(env, 'github');
     const glOAuth = await resolveEdgeGitOAuthCredentials(env, 'gitlab');
     const geOAuth = await resolveEdgeGitOAuthCredentials(env, 'gitee');
@@ -428,6 +521,7 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
       hasAdminPassword: Boolean(env.ACCESS_PASSWORD || savedHash),
       usingEnvPassword: Boolean(env.ACCESS_PASSWORD),
       requireLoginGate,
+      allowNonAdminCode,
       defaultTargetRepoUrl: env.TARGET_REPO_URL || 'https://github.com/757926525/bcai',
       appUrl: getAppUrl(request, env),
       envProviders: {
@@ -442,7 +536,7 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
       },
       d1Bound: Boolean(env.DB || extDb),
       dbProvider: env.DB ? 'cf-d1-native' : extDb?.provider || 'unconfigured',
-      bucketBound: Boolean(env.BUCKET || getS3ConfigFromEnv(env)),
+      bucketBound: Boolean(env.BUCKET || s3Cfg),
       githubOAuthConfigured: Boolean(ghOAuth.clientId && ghOAuth.clientSecret),
       gitOAuthProviders: {
         github: Boolean(ghOAuth.clientId && ghOAuth.clientSecret),
@@ -526,6 +620,21 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
       message: enabled
         ? '已开启全站访问限制：未登录管理员将看到登录拦截界面'
         : '已关闭全站访问限制：普通访客可直接进入工作台',
+    });
+  }
+
+  if (pathname === '/api/auth/non-admin-code' && method === 'POST') {
+    if (!(await isEdgeAdmin(request, env))) return jsonRes({ error: '仅限管理员操作' }, 401);
+    const body = (await request.json().catch(() => ({}))) as { enabled?: boolean };
+    const enabled = Boolean(body.enabled);
+    const okSaved = await setD1Setting(env, 'allow_non_admin_code', enabled ? '1' : '0');
+    if (!okSaved) {
+      return jsonRes({ error: 'Edge 模式下持久化该开关需绑定 D1 (DB) 或 R2 (BUCKET)/S3，或在环境变量设置 ALLOW_NON_ADMIN_CODE。' }, 400);
+    }
+    return jsonRes({
+      ok: true,
+      allowNonAdminCode: enabled,
+      message: enabled ? '已允许非管理员使用 AI 编程功能' : '已关闭非管理员编程权限：非管理员访问 AI 编程区将被拦截',
     });
   }
 
@@ -734,8 +843,16 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
       baseUrl?: string;
       apiKey?: string;
       accountId?: string;
+      mode?: 'chat' | 'code' | 'repo';
     };
-    const { model, messages, temperature = 0.7, providerType = 'workers-ai', source = 'env', baseUrl, apiKey, accountId } = body;
+    const { model, messages, temperature = 0.7, providerType = 'workers-ai', source = 'env', baseUrl, apiKey, accountId, mode = 'chat' } = body;
+
+    if (mode === 'code' && !(await getEdgeAllowNonAdminCode(env)) && !(await isEdgeAdmin(request, env))) {
+      return jsonRes(
+        { error: '管理员已关闭“非管理员可使用编程功能”开关，请先在右上角登录管理员，或切换至普通对话 / 绘图区。' },
+        403
+      );
+    }
 
     if (providerType === 'workers-ai' || model.startsWith('@cf/')) {
       const formatted = formatEdgeMessages(messages);
@@ -1294,7 +1411,7 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
   }
 
   // Database Status / Items (Native D1 OR External Multi-DB)
-  const extDb = getEdgeExternalDbConfig(env);
+  const extDb = await resolveEdgeExternalDbConfig(env);
 
   if (pathname === '/api/db/status' && method === 'GET') {
     if (env.DB) {
@@ -1323,6 +1440,7 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
           d1Bound: true,
           label: info.label,
           itemCount: info.count,
+          configSummary: buildEdgeSafeDbSummary(extDb),
         });
       } catch (err: any) {
         return jsonRes({
@@ -1331,10 +1449,63 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
           connected: false,
           d1Bound: true,
           label: `${dbProviderLabel(extDb.provider)} 连接异常: ${err?.message}`,
+          configSummary: buildEdgeSafeDbSummary(extDb),
         });
       }
     }
-    return jsonRes({ mode: 'unconfigured', connected: false, d1Bound: false, label: '未绑定远程数据库 (env.DB / Turso / Supabase / Neon)', itemCount: 0 });
+    return jsonRes({
+      mode: 'unconfigured',
+      connected: false,
+      d1Bound: false,
+      label: '未绑定远程数据库 (D1 / Supabase / Neon / PlanetScale / TiDB / Turso / Upstash)',
+      itemCount: 0,
+    });
+  }
+
+  if (pathname === '/api/db/config' && method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as Partial<ExternalDbConfig> & { clear?: boolean };
+    if (body.clear) {
+      await deleteD1Setting(env, 'ext_db_config');
+      return jsonRes({ ok: true, mode: env.DB ? 'cloudflare-d1-binding' : 'unconfigured' });
+    }
+    const provider: ExternalDbProvider = (body.provider as ExternalDbProvider) || 'd1-http';
+    const cfg: ExternalDbConfig = {
+      provider,
+      accountId: body.accountId?.trim(),
+      databaseId: body.databaseId?.trim(),
+      apiToken: body.apiToken?.trim(),
+      tursoUrl: body.tursoUrl?.trim(),
+      tursoAuthToken: body.tursoAuthToken?.trim(),
+      supabaseUrl: body.supabaseUrl?.trim(),
+      supabaseKey: body.supabaseKey?.trim(),
+      neonConnectionString: body.neonConnectionString?.trim(),
+      planetscaleUrl: body.planetscaleUrl?.trim(),
+      planetscaleHost: body.planetscaleHost?.trim(),
+      planetscaleUsername: body.planetscaleUsername?.trim(),
+      planetscalePassword: body.planetscalePassword?.trim(),
+      tidbUrl: body.tidbUrl?.trim(),
+      tidbHost: body.tidbHost?.trim(),
+      tidbUsername: body.tidbUsername?.trim(),
+      tidbPassword: body.tidbPassword?.trim(),
+      tidbDatabase: body.tidbDatabase?.trim() || 'test',
+      upstashUrl: body.upstashUrl?.trim(),
+      upstashToken: body.upstashToken?.trim(),
+    };
+    try {
+      const info = await testAndInitExternalDb(cfg);
+      const saved = await setD1Setting(env, 'ext_db_config', JSON.stringify(cfg));
+      return jsonRes({
+        ok: true,
+        provider,
+        mode: provider === 'd1-http' ? 'cloudflare-d1-http' : provider,
+        configSummary: buildEdgeSafeDbSummary(cfg),
+        message: saved
+          ? `${info.label}（已自动校验建表并保存配置）`
+          : `${info.label}（测试已通过！当前 Pages 未绑定 D1/R2 配置容器，请在 Cloudflare Pages Secrets 设置对应环境变量以长期生效）`,
+      });
+    } catch (err: any) {
+      return jsonRes({ error: `${dbProviderLabel(provider)} 验证失败: ${err?.message || '未知错误'}` }, 400);
+    }
   }
 
   if (pathname === '/api/db/items' && method === 'GET') {
@@ -1437,7 +1608,7 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
         return jsonRes({ configured: true, connected: false, mode: 'error', label: err?.message });
       }
     }
-    const s3 = getS3ConfigFromEnv(env);
+    const s3 = await resolveEdgeS3Config(env);
     if (s3) {
       try {
         const objs = await s3ListObjects(s3);
@@ -1448,12 +1619,71 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
           bucketName: s3.bucket,
           itemCount: objs.length,
           label: `S3/OSS/COS 存储桶已连通 (${s3.bucket})`,
+          configSummary: {
+            endpoint: s3.endpoint,
+            region: s3.region,
+            bucket: s3.bucket,
+            addressingStyle: s3.addressingStyle || 'path',
+          },
         });
       } catch (err: any) {
-        return jsonRes({ configured: true, connected: false, mode: 'error', label: err?.message });
+        return jsonRes({
+          configured: true,
+          connected: false,
+          mode: 'error',
+          bucketName: s3.bucket,
+          label: err?.message,
+          configSummary: {
+            endpoint: s3.endpoint,
+            region: s3.region,
+            bucket: s3.bucket,
+            addressingStyle: s3.addressingStyle || 'path',
+          },
+        });
       }
     }
     return jsonRes({ configured: false, connected: false, mode: 'unconfigured', label: '未绑定存储桶 (env.BUCKET / S3)' });
+  }
+
+  if (pathname === '/api/bucket/config' && method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      endpoint?: string;
+      region?: string;
+      bucket?: string;
+      accessKeyId?: string;
+      secretAccessKey?: string;
+      addressingStyle?: 'path' | 'virtual';
+      clear?: boolean;
+    };
+    if (body.clear) {
+      await deleteD1Setting(env, 'ext_bucket_config');
+      return jsonRes({ ok: true, message: '已清除存储桶配置' });
+    }
+    if (!body.endpoint || !body.bucket || !body.accessKeyId || !body.secretAccessKey) {
+      return jsonRes({ error: '请填写完整的 Endpoint、Bucket 名称、Access Key ID 与 Secret Access Key' }, 400);
+    }
+    const cfg: S3Config = {
+      endpoint: body.endpoint.trim(),
+      region: (body.region || 'auto').trim(),
+      bucket: body.bucket.trim(),
+      accessKeyId: body.accessKeyId.trim(),
+      secretAccessKey: body.secretAccessKey.trim(),
+      ...(body.addressingStyle ? { addressingStyle: body.addressingStyle } : {}),
+    };
+    try {
+      const objs = await s3ListObjects(cfg);
+      const saved = await setD1Setting(env, 'ext_bucket_config', JSON.stringify(cfg));
+      return jsonRes({
+        ok: true,
+        bucketName: cfg.bucket,
+        itemCount: objs.length,
+        message: saved
+          ? `存储桶 ${cfg.bucket} 验证并绑定成功`
+          : `存储桶 ${cfg.bucket} 测试连通！提示：在 Cloudflare Pages Secrets 设置 S3_* 变量可无容器持久化`,
+      });
+    } catch (err: any) {
+      return jsonRes({ error: err?.message || '存储桶验证失败' }, 400);
+    }
   }
 
   if (pathname === '/api/bucket/items' && method === 'GET') {
@@ -1464,7 +1694,7 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
         items: listed.objects.map((o) => ({ key: o.key, size: o.size, lastModified: o.uploaded.toISOString() })),
       });
     }
-    const s3 = getS3ConfigFromEnv(env);
+    const s3 = await resolveEdgeS3Config(env);
     if (s3) return jsonRes({ configured: true, items: await s3ListObjects(s3), bucketName: s3.bucket });
     return jsonRes({ configured: false, items: [] });
   }
@@ -1487,7 +1717,7 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
     if (env.BUCKET) {
       await env.BUCKET.put(key, bytes, { httpMetadata: { contentType: body.mimeType || 'application/octet-stream' } });
     } else {
-      const s3 = getS3ConfigFromEnv(env);
+      const s3 = await resolveEdgeS3Config(env);
       if (!s3) return jsonRes({ error: '未绑定对象存储桶' }, 400);
       await s3PutObject(s3, key, bytes, body.mimeType || 'application/octet-stream');
     }
@@ -1557,7 +1787,7 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
         headers: { 'content-type': obj.httpMetadata?.contentType || 'application/octet-stream' },
       });
     }
-    const s3 = getS3ConfigFromEnv(env);
+    const s3 = await resolveEdgeS3Config(env);
     if (!s3) return jsonRes({ error: '未绑定对象存储桶' }, 400);
     const obj = await s3GetObject(s3, key);
     const copy = new Uint8Array(obj.bytes.byteLength);
@@ -1571,7 +1801,7 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
     if (env.BUCKET) {
       await env.BUCKET.delete(key);
     } else {
-      const s3 = getS3ConfigFromEnv(env);
+      const s3 = await resolveEdgeS3Config(env);
       if (!s3) return jsonRes({ error: '未绑定对象存储桶' }, 400);
       await s3DeleteObject(s3, key);
     }
@@ -1640,7 +1870,7 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
       }
     }
 
-    const s3 = getS3ConfigFromEnv(env);
+    const s3 = await resolveEdgeS3Config(env);
     if (env.BUCKET) {
       try {
         await env.BUCKET.put('bcai-sync/conversations.json', JSON.stringify({ syncedAt: now, conversations }, null, 2));
@@ -1697,6 +1927,16 @@ export async function handleEdgeRequest(request: Request, env: CFEnv): Promise<R
       if (!obj) return jsonRes({ error: '存储桶尚无同步记录' }, 404);
       const parsed = JSON.parse(await obj.text());
       return jsonRes({ ok: true, source: 'bucket', conversations: parsed.conversations || [] });
+    }
+    const s3 = await resolveEdgeS3Config(env);
+    if (s3) {
+      try {
+        const obj = await s3GetObject(s3, 'bcai-sync/conversations.json');
+        const parsed = JSON.parse(new TextDecoder().decode(obj.bytes));
+        return jsonRes({ ok: true, source: 'bucket', conversations: parsed.conversations || [] });
+      } catch {
+        return jsonRes({ error: '外部存储桶尚无同步记录' }, 404);
+      }
     }
     return jsonRes({ error: '未绑定数据库或存储桶' }, 400);
   }

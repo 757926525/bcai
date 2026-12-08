@@ -431,6 +431,72 @@ export const ConnectorsWorkspace: React.FC<ConnectorsWorkspaceProps> = ({ onShow
             })}
           </div>
         )}
+
+        {/* Bottom Usage & Credential Guide */}
+        <section className="rounded-xl border wb-border wb-panel p-4 sm:p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b wb-border pb-3">
+            <div>
+              <h3 className="text-sm font-semibold wb-ink">连接器使用说明与各平台凭证获取指南</h3>
+              <p className="text-xs wb-muted mt-0.5">
+                连接成功后，除可在此实时测活外，还可在 AI 编程对话中直接通过指令或按钮一键保存生成的代码。
+              </p>
+            </div>
+            <span className="text-[11px] font-mono px-2.5 py-1 rounded border wb-border wb-bg wb-muted">
+              支持 /save 快捷指令 & 代码块一键存入
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs leading-relaxed wb-muted">
+            <div className="rounded-lg border wb-border wb-bg p-3 space-y-1.5">
+              <div className="font-semibold wb-ink">一、对话一键存入代码（Alist / WebDAV / Webhook）</div>
+              <p>
+                1. 在 AI 生成代码块下方点击 <strong className="wb-ink">「存连接器」</strong> 按钮，即可把当前代码写入默认或已连通的网盘/Webhook。
+              </p>
+              <p>
+                2. 在对话框输入 <code className="font-mono wb-ink">/save app.tsx</code>（或 <code className="font-mono wb-ink">/save 连接器名称 src/main.ts</code>），系统会自动提取最近一份完整代码并直接上传至目标连接器目录。
+              </p>
+              <p>
+                3. 「备注/附加配置」框可填写默认存放子目录（如 <code className="font-mono">bcai-code/project1</code>），未填时默认写入 <code className="font-mono">bcai-code/</code>。
+              </p>
+            </div>
+
+            <div className="rounded-lg border wb-border wb-bg p-3 space-y-1.5">
+              <div className="font-semibold wb-ink">二、主流网盘接入要点</div>
+              <p>
+                • <strong className="wb-ink">Alist 聚合网盘</strong>：填入 Alist 根域名（如 <code className="font-mono">https://pan.xx.com</code>），在 Alist 后台「设置 → 其他 → 令牌」复制管理员 Token；上传走 <code className="font-mono">PUT /api/fs/put</code>。
+              </p>
+              <p>
+                • <strong className="wb-ink">WebDAV（坚果云 / Nextcloud / 123云盘）</strong>：地址以 <code className="font-mono">/dav/</code> 结尾，账号填登录邮箱，密码务必使用平台生成的「第三方应用授权密码」。
+              </p>
+              <p>
+                • <strong className="wb-ink">OneDrive / Google Drive</strong>：填入对应 Graph API / Drive v3 端点与 OAuth Bearer Token。
+              </p>
+            </div>
+
+            <div className="rounded-lg border wb-border wb-bg p-3 space-y-1.5">
+              <div className="font-semibold wb-ink">三、邮箱通知与部署平台</div>
+              <p>
+                • <strong className="wb-ink">Resend 邮箱</strong>：前往 resend.com → API Keys 创建 <code className="font-mono">re_...</code> 密钥，账号栏填写已验证的发件人邮箱，保存即可自动验证域名连通性。
+              </p>
+              <p>
+                • <strong className="wb-ink">Cloudflare / Vercel / Netlify</strong>：填入账号个人 Access Token 与对应 Account ID / Project ID / Site ID，方便集中巡检各部署平台的授权状态。
+              </p>
+            </div>
+
+            <div className="rounded-lg border wb-border wb-bg p-3 space-y-1.5">
+              <div className="font-semibold wb-ink">四、自定义 Webhook 数据格式 & 状态灯</div>
+              <p>
+                • 指向自建服务或自动化平台（n8n / Zapier / Flyflow）的 HTTPS 端点，开启鉴权可填写 Bearer Token。
+              </p>
+              <p>
+                • 推送代码时，工作台会以 <code className="font-mono">POST JSON</code> 发送：<code className="font-mono">{`{ event: "bcai.save_code", filename, path, lang, code, savedAt }`}</code>。
+              </p>
+              <p>
+                • 右上角状态灯实时反映 HTTP 探活结果与延迟（ms）；内网及回环地址会被安全策略自动拦截。
+              </p>
+            </div>
+          </div>
+        </section>
       </div>
     </div>
   );

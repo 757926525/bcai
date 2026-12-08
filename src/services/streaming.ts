@@ -165,11 +165,12 @@ export async function streamChatCompletion(params: {
   provider?: ExternalProvider;
   messages: StreamMessagePayload[];
   temperature: number;
+  mode?: 'chat' | 'code' | 'repo';
   accessPassword?: string;
   signal: AbortSignal;
   callbacks: StreamCallbacks;
 }): Promise<void> {
-  const { modelId, provider, messages, temperature, accessPassword, signal, callbacks } = params;
+  const { modelId, provider, messages, temperature, mode, accessPassword, signal, callbacks } = params;
 
   const canDirectClientStream =
     provider &&
@@ -192,6 +193,7 @@ export async function streamChatCompletion(params: {
         model: modelId,
         messages,
         temperature,
+        mode,
         providerType: provider?.providerType || (modelId.startsWith('@cf/') ? 'workers-ai' : 'openai-compatible'),
         source: provider?.source || 'env',
         baseUrl: provider?.baseUrl,

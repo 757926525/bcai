@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
   BookOpen,
+  ChevronDown,
+  ChevronUp,
   CloudUpload,
   Database,
   Download,
@@ -42,11 +44,13 @@ interface BucketObjectItem {
 }
 
 const DB_PROVIDERS: Array<{ id: DbProviderType; label: string; badge: string; hint: string }> = [
-  { id: 'd1-http', label: 'Cloudflare D1', badge: '5GB 免费 · 自动建表', hint: '需要 Account ID、Database UUID 与含 D1:Edit 权限的 CF API Token。' },
-  { id: 'turso', label: 'Turso / libSQL', badge: '9GB 免费 · SQLite', hint: '填写 libsql://...turso.io 或 https://...turso.io 与 Auth Token，自动建表。' },
-  { id: 'supabase', label: 'Supabase Postgres', badge: '500MB 免费 · REST', hint: '填写 Project URL 与 service_role/anon Key（请先在 SQL Editor 运行 schema.sql）。' },
-  { id: 'neon', label: 'Neon Serverless PG', badge: '0.5GB 免费 · 自动建表', hint: '填写 Neon PostgreSQL 连接字符串，通过 HTTPS SQL API 自动建表。' },
-  { id: 'upstash', label: 'Upstash Redis REST', badge: '免费 KV · 零冷启动', hint: '填写 Upstash REST URL 与 REST Token，支持毫秒级读写。' },
+  { id: 'd1-http', label: 'Cloudflare D1', badge: '5GB 免费 · 自动建表', hint: '填写 Account ID、Database UUID 与含 D1:Edit 权限的 API Token；部署在 Pages 可原生绑定 DB。' },
+  { id: 'supabase', label: 'Supabase PG', badge: '500MB 免费 · REST', hint: '填写 Project URL 与 service_role/anon Key（请先在 Supabase SQL Editor 执行仓库 schema.sql）。' },
+  { id: 'neon', label: 'Neon Serverless PG', badge: '0.5GB 免费 · 自动建表', hint: '填写 Neon PostgreSQL 连接字符串（postgresql://...），通过 HTTPS SQL 接口自动建表。' },
+  { id: 'planetscale', label: 'PlanetScale MySQL', badge: 'Serverless MySQL', hint: '填写 PlanetScale 连接串或 Host / Username / Password，自动以 MySQL 表结构建表。' },
+  { id: 'tidb', label: 'TiDB Serverless', badge: '5GB 免费 · 分布式 MySQL', hint: '填写 TiDB Cloud mysql:// 连接串，或分别填写 Host / Username / Password / Database，自动建表。' },
+  { id: 'turso', label: 'Turso / libSQL', badge: '9GB 免费 · 边缘 SQLite', hint: '填写 libsql://...turso.io 或 https://...turso.io 与 Auth Token，自动建表。' },
+  { id: 'upstash', label: 'Upstash Redis', badge: '免费 KV · 零冷启动', hint: '填写 Upstash REST URL 与 REST Token，适合边缘节点高频读写。' },
 ];
 
 const BUCKET_PRESETS: Array<{
@@ -55,13 +59,14 @@ const BUCKET_PRESETS: Array<{
   endpointHint: string;
   defaultRegion: string;
   style: S3AddressingStyle;
+  quotaNote: string;
 }> = [
-  { id: 'r2', label: 'Cloudflare R2', endpointHint: 'https://<ACCOUNT_ID>.r2.cloudflarestorage.com', defaultRegion: 'auto', style: 'path' },
-  { id: 'oss', label: '阿里云 OSS', endpointHint: 'https://oss-cn-hangzhou.aliyuncs.com', defaultRegion: 'cn-hangzhou', style: 'virtual' },
-  { id: 'cos', label: '腾讯云 COS', endpointHint: 'https://cos.ap-guangzhou.myqcloud.com', defaultRegion: 'ap-guangzhou', style: 'virtual' },
-  { id: 'aws', label: 'AWS S3', endpointHint: 'https://s3.us-east-1.amazonaws.com', defaultRegion: 'us-east-1', style: 'virtual' },
-  { id: 'minio', label: 'MinIO / 自建 S3', endpointHint: 'https://s3.yourdomain.com', defaultRegion: 'us-east-1', style: 'path' },
-  { id: 'b2', label: 'Backblaze B2 / 七牛 Kodo', endpointHint: 'https://s3.us-west-004.backblazeb2.com', defaultRegion: 'us-west-004', style: 'path' },
+  { id: 'r2', label: 'Cloudflare R2', endpointHint: 'https://<ACCOUNT_ID>.r2.cloudflarestorage.com', defaultRegion: 'auto', style: 'path', quotaNote: '10GB/月免费 · 零流量费' },
+  { id: 'b2', label: 'Backblaze B2', endpointHint: 'https://s3.us-west-004.backblazeb2.com', defaultRegion: 'us-west-004', style: 'path', quotaNote: '10GB 免费 S3 兼容桶' },
+  { id: 'oss', label: '阿里云 OSS', endpointHint: 'https://oss-cn-hangzhou.aliyuncs.com', defaultRegion: 'cn-hangzhou', style: 'virtual', quotaNote: 'Virtual-Hosted 签名' },
+  { id: 'cos', label: '腾讯云 COS', endpointHint: 'https://cos.ap-guangzhou.myqcloud.com', defaultRegion: 'ap-guangzhou', style: 'virtual', quotaNote: 'Virtual-Hosted 签名' },
+  { id: 'aws', label: 'AWS S3', endpointHint: 'https://s3.us-east-1.amazonaws.com', defaultRegion: 'us-east-1', style: 'virtual', quotaNote: '5GB 首年免费' },
+  { id: 'minio', label: 'MinIO / 七牛 / 自建', endpointHint: 'https://s3.yourdomain.com', defaultRegion: 'us-east-1', style: 'path', quotaNote: 'Path-Style 自托管/免费额度' },
 ];
 
 export const DatabaseDrawer: React.FC<DatabaseDrawerProps> = ({
@@ -80,7 +85,10 @@ export const DatabaseDrawer: React.FC<DatabaseDrawerProps> = ({
   const [filterType, setFilterType] = useState<'all' | 'image' | 'file'>('all');
   const [uploadTarget, setUploadTarget] = useState<'db' | 'bucket'>('db');
   const [loading, setLoading] = useState(false);
-  const [showDbGuide, setShowDbGuide] = useState(false);
+
+  // Collapsible external DB & bucket integration section
+  const [configExpanded, setConfigExpanded] = useState(true);
+  const [showDbGuide, setShowDbGuide] = useState(true);
 
   // Multi-DB Config State
   const [dbProvider, setDbProvider] = useState<DbProviderType>('d1-http');
@@ -92,6 +100,15 @@ export const DatabaseDrawer: React.FC<DatabaseDrawerProps> = ({
   const [supabaseUrl, setSupabaseUrl] = useState('');
   const [supabaseKey, setSupabaseKey] = useState('');
   const [neonConnStr, setNeonConnStr] = useState('');
+  const [planetscaleUrl, setPlanetscaleUrl] = useState('');
+  const [planetscaleHost, setPlanetscaleHost] = useState('');
+  const [planetscaleUsername, setPlanetscaleUsername] = useState('');
+  const [planetscalePassword, setPlanetscalePassword] = useState('');
+  const [tidbUrl, setTidbUrl] = useState('');
+  const [tidbHost, setTidbHost] = useState('');
+  const [tidbUsername, setTidbUsername] = useState('');
+  const [tidbPassword, setTidbPassword] = useState('');
+  const [tidbDatabase, setTidbDatabase] = useState('test');
   const [upstashUrl, setUpstashUrl] = useState('');
   const [upstashToken, setUpstashToken] = useState('');
 
@@ -99,7 +116,7 @@ export const DatabaseDrawer: React.FC<DatabaseDrawerProps> = ({
   const [bindingErr, setBindingErr] = useState('');
   const [savingBind, setSavingBind] = useState(false);
 
-  // Multi-Bucket (R2 / OSS / COS / S3 / MinIO) Config State
+  // Multi-Bucket (R2 / B2 / OSS / COS / S3 / MinIO) Config State
   const [bucketPreset, setBucketPreset] = useState('r2');
   const [s3Endpoint, setS3Endpoint] = useState('');
   const [s3Region, setS3Region] = useState('auto');
@@ -133,8 +150,36 @@ export const DatabaseDrawer: React.FC<DatabaseDrawerProps> = ({
   };
 
   useEffect(() => {
-    if (open) refresh();
+    if (open) {
+      refresh();
+      setConfigExpanded(!(dbStatus.connected && bucketStatus.connected));
+    }
   }, [open, filterType]);
+
+  // Pre-fill non-secret host/endpoint/bucket fields from backend configSummary
+  useEffect(() => {
+    const dbSum = dbStatus.configSummary;
+    if (dbSum?.provider && DB_PROVIDERS.some((p) => p.id === dbSum.provider)) {
+      setDbProvider(dbSum.provider as DbProviderType);
+      if (dbSum.accountId && !accountId) setAccountId(dbSum.accountId);
+      if (dbSum.databaseId && !databaseId) setDatabaseId(dbSum.databaseId);
+      if (dbSum.endpointOrHost) {
+        if (dbSum.provider === 'turso' && !tursoUrl) setTursoUrl(dbSum.endpointOrHost);
+        if (dbSum.provider === 'supabase' && !supabaseUrl) setSupabaseUrl(dbSum.endpointOrHost);
+        if (dbSum.provider === 'planetscale' && !planetscaleHost) setPlanetscaleHost(dbSum.endpointOrHost);
+        if (dbSum.provider === 'tidb' && !tidbHost) setTidbHost(dbSum.endpointOrHost);
+        if (dbSum.provider === 'upstash' && !upstashUrl) setUpstashUrl(dbSum.endpointOrHost);
+      }
+      if (dbSum.database && !tidbDatabase) setTidbDatabase(dbSum.database);
+    }
+    const bktSum = bucketStatus.configSummary;
+    if (bktSum) {
+      if (bktSum.endpoint && !s3Endpoint) setS3Endpoint(bktSum.endpoint);
+      if (bktSum.bucket && !s3Bucket) setS3Bucket(bktSum.bucket);
+      if (bktSum.region) setS3Region(bktSum.region);
+      if (bktSum.addressingStyle) setS3Style(bktSum.addressingStyle);
+    }
+  }, [dbStatus.configSummary, bucketStatus.configSummary]);
 
   if (!open) return null;
 
@@ -143,6 +188,14 @@ export const DatabaseDrawer: React.FC<DatabaseDrawerProps> = ({
     if (dbProvider === 'turso') return Boolean(tursoUrl.trim() && tursoAuthToken.trim());
     if (dbProvider === 'supabase') return Boolean(supabaseUrl.trim() && supabaseKey.trim());
     if (dbProvider === 'neon') return Boolean(neonConnStr.trim());
+    if (dbProvider === 'planetscale') {
+      return Boolean(
+        planetscaleUrl.trim() || (planetscaleHost.trim() && planetscaleUsername.trim() && planetscalePassword.trim())
+      );
+    }
+    if (dbProvider === 'tidb') {
+      return Boolean(tidbUrl.trim() || (tidbHost.trim() && tidbUsername.trim() && tidbPassword.trim()));
+    }
     return Boolean(upstashUrl.trim() && upstashToken.trim());
   })();
 
@@ -165,6 +218,15 @@ export const DatabaseDrawer: React.FC<DatabaseDrawerProps> = ({
           supabaseUrl,
           supabaseKey,
           neonConnectionString: neonConnStr,
+          planetscaleUrl,
+          planetscaleHost,
+          planetscaleUsername,
+          planetscalePassword,
+          tidbUrl,
+          tidbHost,
+          tidbUsername,
+          tidbPassword,
+          tidbDatabase,
           upstashUrl,
           upstashToken,
         }),
@@ -176,6 +238,10 @@ export const DatabaseDrawer: React.FC<DatabaseDrawerProps> = ({
       setTursoAuthToken('');
       setSupabaseKey('');
       setNeonConnStr('');
+      setPlanetscaleUrl('');
+      setPlanetscalePassword('');
+      setTidbUrl('');
+      setTidbPassword('');
       setUpstashToken('');
       refresh();
     } catch (err: any) {
@@ -191,7 +257,7 @@ export const DatabaseDrawer: React.FC<DatabaseDrawerProps> = ({
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ clear: true }),
     });
-    setBindingMsg('已解绑远程数据库，切回本地持久化');
+    setBindingMsg('已解绑远程数据库，切回默认持久化');
     refresh();
   };
 
@@ -376,9 +442,12 @@ export const DatabaseDrawer: React.FC<DatabaseDrawerProps> = ({
     if (loc && loc !== 'local') {
       const map: Record<string, string> = {
         d1: 'Cloudflare D1',
+        'd1-http': 'Cloudflare D1',
         turso: 'Turso libSQL',
         supabase: 'Supabase',
         neon: 'Neon PG',
+        planetscale: 'PlanetScale',
+        tidb: 'TiDB Serverless',
         upstash: 'Upstash Redis',
       };
       return (
@@ -408,10 +477,10 @@ export const DatabaseDrawer: React.FC<DatabaseDrawerProps> = ({
             <Database className="w-5 h-5 wb-accent-text shrink-0" />
             <div className="min-w-0">
               <h2 className="text-base sm:text-lg font-semibold wb-ink truncate">
-                多数据库（D1 / Turso / Supabase / Neon / Upstash）· 多存储桶管理
+                外站多数据库（Supabase / Neon / PlanetScale / TiDB / Turso / D1）· 多存储桶
               </h2>
               <p className="text-xs wb-muted truncate">
-                支持 Cloudflare D1/R2、Turso、Supabase、Neon、Upstash 及阿里云 OSS / 腾讯云 COS / S3 / MinIO
+                管理员填表一键接入外站数据库与免费存储桶，配备真实连通状态灯与详尽建库指引
               </p>
             </div>
           </div>
@@ -435,7 +504,7 @@ export const DatabaseDrawer: React.FC<DatabaseDrawerProps> = ({
               <span className="inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0">
                 <span
                   className={`w-2.5 h-2.5 rounded-full ${
-                    dbStatus.connected ? 'bg-emerald-600' : dbStatus.d1Bound ? 'bg-red-600' : 'bg-amber-500'
+                    dbStatus.connected ? 'bg-emerald-600 shadow-[0_0_8px_rgba(16,185,129,0.7)]' : dbStatus.d1Bound ? 'bg-red-600' : 'bg-amber-500'
                   }`}
                 />
                 <span>{dbStatus.connected ? '已连通' : dbStatus.d1Bound ? '异常' : '本地回退'}</span>
@@ -450,7 +519,7 @@ export const DatabaseDrawer: React.FC<DatabaseDrawerProps> = ({
               <span className="inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0">
                 <span
                   className={`w-2.5 h-2.5 rounded-full ${
-                    bucketStatus.connected ? 'bg-emerald-600' : bucketStatus.configured ? 'bg-red-600' : 'bg-slate-400'
+                    bucketStatus.connected ? 'bg-emerald-600 shadow-[0_0_8px_rgba(16,185,129,0.7)]' : bucketStatus.configured ? 'bg-red-600' : 'bg-slate-400'
                   }`}
                 />
                 <span>{bucketStatus.connected ? '已连通' : bucketStatus.configured ? '异常' : '未连接'}</span>
@@ -493,7 +562,7 @@ export const DatabaseDrawer: React.FC<DatabaseDrawerProps> = ({
           <div className="rounded-xl border wb-border wb-bg p-3.5 flex flex-wrap items-center justify-between gap-3">
             <div className="text-xs wb-ink">
               <span className="font-semibold">对话历史同步 ({conversations.length} 个会话)</span>
-              <span className="wb-muted ml-2">支持双向同步到已绑定的远程数据库与对象存储桶。</span>
+              <span className="wb-muted ml-2">支持双向同步到已绑定的外站数据库与对象存储桶。</span>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -515,198 +584,304 @@ export const DatabaseDrawer: React.FC<DatabaseDrawerProps> = ({
             </div>
           </div>
 
-          {/* Multi-Database Selector & Config Form */}
-          <form onSubmit={handleBindDb} className="rounded-xl border wb-border p-4 space-y-3 wb-bg">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-semibold wb-ink">选择并绑定远程数据库</h3>
-                <p className="text-xs wb-muted">{activeDbMeta.hint}</p>
+          {/* Collapsible External Database & Bucket Section */}
+          <div className="rounded-xl border wb-border wb-bg overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setConfigExpanded((v) => !v)}
+              className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition-colors"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Database className="w-4 h-4 wb-accent-text shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold wb-ink">
+                    外站数据库与免费存储桶接入表单 & 接入说明（可展开 / 收拢）
+                  </div>
+                  <div className="text-[11px] wb-muted truncate">
+                    支持 Supabase · Neon · PlanetScale · TiDB Serverless · Turso · Cloudflare D1 · Upstash 及免费对象存储桶
+                  </div>
+                </div>
               </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowDbGuide((v) => !v)}
-                  className="h-8 px-3 rounded-lg border wb-border wb-panel text-xs font-medium wb-accent-text inline-flex items-center gap-1"
-                >
-                  <BookOpen className="w-3.5 h-3.5" />
-                  <span>{showDbGuide ? '收起接入说明' : '多数据库接入指南'}</span>
-                </button>
-                {dbStatus.d1Bound && (
-                  <button
-                    type="button"
-                    onClick={handleUnbindDb}
-                    className="h-8 px-3 rounded-lg border wb-border wb-panel text-xs wb-muted hover:wb-ink"
-                  >
-                    解绑数据库
-                  </button>
-                )}
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="hidden sm:inline-flex items-center gap-1 text-[11px] wb-muted px-2 py-0.5 rounded border wb-border wb-panel">
+                  <span className={`w-2 h-2 rounded-full ${dbStatus.connected ? 'bg-emerald-600' : 'bg-amber-500'}`} />
+                  <span>{dbStatus.connected ? '库已连' : '库待连'}</span>
+                </span>
+                <span className="hidden sm:inline-flex items-center gap-1 text-[11px] wb-muted px-2 py-0.5 rounded border wb-border wb-panel">
+                  <span className={`w-2 h-2 rounded-full ${bucketStatus.connected ? 'bg-emerald-600' : 'bg-slate-400'}`} />
+                  <span>{bucketStatus.connected ? '桶已连' : '桶待连'}</span>
+                </span>
+                <span className="h-8 px-2.5 rounded-lg border wb-border wb-panel text-xs font-medium wb-ink inline-flex items-center gap-1">
+                  {configExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                  <span>{configExpanded ? '收拢' : '打开配置'}</span>
+                </span>
               </div>
-            </div>
+            </button>
 
-            <div className="flex flex-wrap gap-1.5">
-              {DB_PROVIDERS.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => setDbProvider(p.id)}
-                  className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
-                    dbProvider === p.id ? 'border-blue-600 wb-tint wb-accent-text' : 'wb-border wb-panel wb-ink'
-                  }`}
-                >
-                  <span>{p.label}</span>
-                  <span className="ml-1.5 text-[10px] opacity-75">{p.badge}</span>
-                </button>
-              ))}
-            </div>
+            {configExpanded && (
+              <div className="p-4 pt-2 border-t wb-border space-y-4">
+                {/* Multi-Database Selector & Config Form */}
+                <form onSubmit={handleBindDb} className="rounded-xl border wb-border p-4 space-y-3 wb-panel">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold wb-ink flex items-center gap-2">
+                        <span>① 外站数据库表单绑定</span>
+                        <span className="inline-flex items-center gap-1 text-[11px] font-normal px-2 py-0.5 rounded border wb-border wb-bg">
+                          <span className={`w-2 h-2 rounded-full ${dbStatus.connected ? 'bg-emerald-600' : dbStatus.d1Bound ? 'bg-red-600' : 'bg-amber-500'}`} />
+                          <span>{dbStatus.connected ? `已接入 ${dbStatus.provider || dbStatus.mode}` : '未连接外站库'}</span>
+                        </span>
+                      </h3>
+                      <p className="text-xs wb-muted mt-0.5">{activeDbMeta.hint}</p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowDbGuide((v) => !v)}
+                        className="h-8 px-3 rounded-lg border wb-border wb-bg text-xs font-medium wb-accent-text inline-flex items-center gap-1"
+                      >
+                        <BookOpen className="w-3.5 h-3.5" />
+                        <span>{showDbGuide ? '收起 6 大数据库说明' : '展开 6 大数据库接入说明'}</span>
+                      </button>
+                      {dbStatus.d1Bound && (
+                        <button
+                          type="button"
+                          onClick={handleUnbindDb}
+                          className="h-8 px-3 rounded-lg border wb-border wb-bg text-xs wb-muted hover:wb-ink"
+                        >
+                          解绑数据库
+                        </button>
+                      )}
+                    </div>
+                  </div>
 
-            {showDbGuide && (
-              <div className="rounded-lg border wb-border wb-panel p-3.5 text-xs space-y-1.5 leading-relaxed wb-muted">
-                <div className="font-semibold wb-ink">多数据库配置要点：</div>
-                <p>• <strong className="wb-ink">Cloudflare D1</strong>：Pages 原生自动绑定 <code className="font-mono">env.DB</code>；独立服务器填写 Account ID + Database UUID + Token 自动建表。</p>
-                <p>• <strong className="wb-ink">Turso / Neon</strong>：填入数据库 URL/连接串与 Token 即可自动完成 <code className="font-mono">media_assets</code> 与 <code className="font-mono">conversations</code> 建表。</p>
-                <p>• <strong className="wb-ink">Supabase</strong>：先在 Supabase SQL Editor 执行仓库根目录 <code className="font-mono">schema.sql</code>，再填入 Project URL 与 Service Role Key。</p>
-                <p>• <strong className="wb-ink">Upstash Redis</strong>：纯 HTTPS REST 接口，适合边缘节点高频读写同步。</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {DB_PROVIDERS.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => setDbProvider(p.id)}
+                        className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+                          dbProvider === p.id ? 'border-blue-600 wb-tint wb-accent-text' : 'wb-border wb-bg wb-ink'
+                        }`}
+                      >
+                        <span>{p.label}</span>
+                        <span className="ml-1.5 text-[10px] opacity-75">{p.badge}</span>
+                      </button>
+                    ))}
+                  </div>
+
+                  {dbProvider === 'd1-http' && (
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                      <input type="text" value={accountId} onChange={(e) => setAccountId(e.target.value)} placeholder="Cloudflare Account ID" className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink" />
+                      <input type="text" value={databaseId} onChange={(e) => setDatabaseId(e.target.value)} placeholder="D1 Database UUID" className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink" />
+                      <input type="password" value={apiToken} onChange={(e) => setApiToken(e.target.value)} placeholder="CF API Token (含 D1 Edit 权限)" className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink" />
+                    </div>
+                  )}
+                  {dbProvider === 'supabase' && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      <input type="text" value={supabaseUrl} onChange={(e) => setSupabaseUrl(e.target.value)} placeholder="Supabase Project URL (https://xxx.supabase.co)" className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink" />
+                      <input type="password" value={supabaseKey} onChange={(e) => setSupabaseKey(e.target.value)} placeholder="Supabase Service Role Key（或已配置 RLS 的 Anon Key）" className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink" />
+                    </div>
+                  )}
+                  {dbProvider === 'neon' && (
+                    <input type="password" value={neonConnStr} onChange={(e) => setNeonConnStr(e.target.value)} placeholder="postgresql://user:pass@ep-xxx.neon.tech/neondb?sslmode=require" className="w-full h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink" />
+                  )}
+                  {dbProvider === 'planetscale' && (
+                    <div className="space-y-2">
+                      <input
+                        type="password"
+                        value={planetscaleUrl}
+                        onChange={(e) => setPlanetscaleUrl(e.target.value)}
+                        placeholder="完整连接 URL（可选：mysql://user:pass@aws.connect.psdb.cloud/db ，与下方三项二选一）"
+                        className="w-full h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink"
+                      />
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                        <input type="text" value={planetscaleHost} onChange={(e) => setPlanetscaleHost(e.target.value)} placeholder="Host (如 aws.connect.psdb.cloud)" className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink" />
+                        <input type="text" value={planetscaleUsername} onChange={(e) => setPlanetscaleUsername(e.target.value)} placeholder="Username" className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink" />
+                        <input type="password" value={planetscalePassword} onChange={(e) => setPlanetscalePassword(e.target.value)} placeholder="Password (pscale_pw_...)" className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink" />
+                      </div>
+                    </div>
+                  )}
+                  {dbProvider === 'tidb' && (
+                    <div className="space-y-2">
+                      <input
+                        type="password"
+                        value={tidbUrl}
+                        onChange={(e) => setTidbUrl(e.target.value)}
+                        placeholder="完整连接串（可选：mysql://user:pass@gateway01.xxx.prod.aws.tidbcloud.com:4000/test ，与下方四项二选一）"
+                        className="w-full h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink"
+                      />
+                      <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5">
+                        <input type="text" value={tidbHost} onChange={(e) => setTidbHost(e.target.value)} placeholder="Host (gateway01...tidbcloud.com)" className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink" />
+                        <input type="text" value={tidbDatabase} onChange={(e) => setTidbDatabase(e.target.value)} placeholder="Database (默认 test)" className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink" />
+                        <input type="text" value={tidbUsername} onChange={(e) => setTidbUsername(e.target.value)} placeholder="Username (xxx.root)" className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink" />
+                        <input type="password" value={tidbPassword} onChange={(e) => setTidbPassword(e.target.value)} placeholder="Password" className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink" />
+                      </div>
+                    </div>
+                  )}
+                  {dbProvider === 'turso' && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      <input type="text" value={tursoUrl} onChange={(e) => setTursoUrl(e.target.value)} placeholder="Turso URL (libsql://your-db.turso.io)" className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink" />
+                      <input type="password" value={tursoAuthToken} onChange={(e) => setTursoAuthToken(e.target.value)} placeholder="Turso Auth Token" className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink" />
+                    </div>
+                  )}
+                  {dbProvider === 'upstash' && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      <input type="text" value={upstashUrl} onChange={(e) => setUpstashUrl(e.target.value)} placeholder="Upstash Redis REST URL (https://xxx.upstash.io)" className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink" />
+                      <input type="password" value={upstashToken} onChange={(e) => setUpstashToken(e.target.value)} placeholder="Upstash REST Token" className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink" />
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      type="submit"
+                      disabled={savingBind || !canSubmitDb}
+                      className="h-9 px-4 rounded-lg wb-accent text-xs font-medium disabled:opacity-40"
+                    >
+                      {savingBind ? '正在验证并自动建表...' : `一键验证并保存 ${activeDbMeta.label}`}
+                    </button>
+                    {bindingMsg && <span className="text-xs text-emerald-600 dark:text-emerald-400">{bindingMsg}</span>}
+                    {bindingErr && <span className="text-xs text-red-600 dark:text-red-400">{bindingErr}</span>}
+                  </div>
+
+                  {showDbGuide && (
+                    <div className="rounded-xl border wb-border wb-bg p-3.5 text-xs space-y-2 leading-relaxed wb-muted">
+                      <div className="font-semibold wb-ink">免费数据库接入详情说明（按站点指引填写上方表单即可一键连接）：</div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                        <div className="rounded-lg border wb-border wb-panel p-2.5 space-y-1">
+                          <div className="font-semibold wb-ink">1. Supabase（Postgres · 500MB 免费）</div>
+                          <p>注册 supabase.com 创建项目后，打开左侧 <strong>SQL Editor</strong> 执行仓库根目录 <code className="font-mono">schema.sql</code> 完成建表；再进入 <strong>Project Settings → API</strong> 复制 <code className="font-mono">Project URL</code> 与 <code className="font-mono">service_role secret</code> 保存即可。</p>
+                        </div>
+                        <div className="rounded-lg border wb-border wb-panel p-2.5 space-y-1">
+                          <div className="font-semibold wb-ink">2. Neon（Serverless PG · 0.5GB 免费）</div>
+                          <p>注册 neon.tech 新建数据库，在 Dashboard 点击 <strong>Connection Details</strong> 复制 <code className="font-mono">postgresql://...sslmode=require</code> 连接串粘贴即可。系统自动通过 HTTPS <code className="font-mono">/sql</code> 建表，兼容 Serverless 边缘环境。</p>
+                        </div>
+                        <div className="rounded-lg border wb-border wb-panel p-2.5 space-y-1">
+                          <div className="font-semibold wb-ink">3. PlanetScale（MySQL / Vitess）</div>
+                          <p>在 PlanetScale 控制台点击 <strong>Connect → Create password</strong>，选择 <strong>@planetscale/database (JavaScript/Serverless)</strong> 获取 Host、Username、Password（或完整 URL），表单自动创建 MySQL 表。</p>
+                        </div>
+                        <div className="rounded-lg border wb-border wb-panel p-2.5 space-y-1">
+                          <div className="font-semibold wb-ink">4. TiDB Serverless（分布式 MySQL · 5GB 免费）</div>
+                          <p>注册 tidbcloud.com 创建免费 Serverless Cluster（含 5GB 存储 + 50M RU/月），在 <strong>Connect → Serverless Driver</strong> 生成密码并复制 Host / Username / Password 或 <code className="font-mono">mysql://</code> 连接串。</p>
+                        </div>
+                        <div className="rounded-lg border wb-border wb-panel p-2.5 space-y-1">
+                          <div className="font-semibold wb-ink">5. Turso（边缘 SQLite · 9GB 免费）</div>
+                          <p>注册 turso.tech 创建数据库，在控制台复制 <code className="font-mono">libsql://xxx.turso.io</code> 地址并点击 <strong>Create Token</strong> 获取 Auth Token，支持毫秒级边缘读与自动建表。</p>
+                        </div>
+                        <div className="rounded-lg border wb-border wb-panel p-2.5 space-y-1">
+                          <div className="font-semibold wb-ink">6. Cloudflare D1（5GB 免费 · 500万行/天）</div>
+                          <p>若部署在 Cloudflare Pages，在 Pages 设置绑定 D1 为 <code className="font-mono">DB</code> 即可零配置直连；独立服务器部署则填写 Account ID、D1 UUID 与含 <code className="font-mono">D1:Edit</code> 权限的 API Token 跨站远程操作。</p>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </form>
+
+                {/* Multi-Cloud Storage Bucket Binding Form */}
+                <form onSubmit={handleBindBucket} className="rounded-xl border wb-border p-4 space-y-3 wb-panel">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold wb-ink flex items-center gap-2">
+                        <span>② 免费对象存储桶表单绑定（R2 · Backblaze B2 · 阿里云 OSS · 腾讯云 COS · S3 · MinIO）</span>
+                        <span className="inline-flex items-center gap-1 text-[11px] font-normal px-2 py-0.5 rounded border wb-border wb-bg">
+                          <span className={`w-2 h-2 rounded-full ${bucketStatus.connected ? 'bg-emerald-600' : bucketStatus.configured ? 'bg-red-600' : 'bg-slate-400'}`} />
+                          <span>{bucketStatus.connected ? `已接入 ${bucketStatus.bucketName || ''}` : '未连接'}</span>
+                        </span>
+                      </h3>
+                      <p className="text-xs wb-muted mt-0.5">
+                        Endpoint 参考：<code className="font-mono">{activeBucketPreset.endpointHint}</code> · {activeBucketPreset.quotaNote}
+                      </p>
+                    </div>
+                    {bucketStatus.configured && (
+                      <button
+                        type="button"
+                        onClick={handleUnbindBucket}
+                        className="h-8 px-3 rounded-lg border wb-border wb-bg text-xs wb-muted hover:wb-ink"
+                      >
+                        清除存储桶配置
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {BUCKET_PRESETS.map((b) => (
+                      <button
+                        key={b.id}
+                        type="button"
+                        onClick={() => applyBucketPreset(b.id)}
+                        className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+                          bucketPreset === b.id ? 'border-blue-600 wb-tint wb-accent-text' : 'wb-border wb-bg wb-ink'
+                        }`}
+                      >
+                        {b.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+                    <input
+                      type="text"
+                      value={s3Endpoint}
+                      onChange={(e) => setS3Endpoint(e.target.value)}
+                      placeholder={activeBucketPreset.endpointHint}
+                      className="lg:col-span-2 h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink"
+                    />
+                    <input
+                      type="text"
+                      value={s3Bucket}
+                      onChange={(e) => setS3Bucket(e.target.value)}
+                      placeholder="Bucket 名称"
+                      className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink"
+                    />
+                    <input
+                      type="text"
+                      value={s3AccessKey}
+                      onChange={(e) => setS3AccessKey(e.target.value)}
+                      placeholder="Access Key ID"
+                      className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink"
+                    />
+                    <input
+                      type="password"
+                      value={s3SecretKey}
+                      onChange={(e) => setS3SecretKey(e.target.value)}
+                      placeholder="Secret Access Key"
+                      className="h-10 px-3 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink"
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={s3Region}
+                        onChange={(e) => setS3Region(e.target.value)}
+                        placeholder="Region (auto)"
+                        className="w-28 h-9 px-2.5 rounded-lg border wb-border wb-bg text-xs font-mono wb-ink"
+                      />
+                      <select
+                        value={s3Style}
+                        onChange={(e) => setS3Style(e.target.value as S3AddressingStyle)}
+                        className="h-9 px-2.5 rounded-lg border wb-border wb-bg text-xs wb-ink"
+                        title="S3 URL 访问样式（OSS/COS 用 Virtual-Hosted，R2/MinIO/B2 用 Path-Style）"
+                      >
+                        <option value="path">Path-Style (R2 / B2 / MinIO)</option>
+                        <option value="virtual">Virtual-Hosted (阿里云 OSS / 腾讯云 COS / AWS)</option>
+                      </select>
+                      <button
+                        type="submit"
+                        disabled={savingBucket || !s3Endpoint.trim() || !s3Bucket.trim() || !s3AccessKey.trim() || !s3SecretKey.trim()}
+                        className="h-9 px-4 rounded-lg wb-accent text-xs font-medium disabled:opacity-40"
+                      >
+                        {savingBucket ? '验证存储桶...' : '一键验证并绑定存储桶'}
+                      </button>
+                    </div>
+                    {bucketMsg && <span className="text-xs text-emerald-600 dark:text-emerald-400">{bucketMsg}</span>}
+                    {bucketErr && <span className="text-xs text-red-600 dark:text-red-400">{bucketErr}</span>}
+                  </div>
+                </form>
               </div>
             )}
-
-            {dbProvider === 'd1-http' && (
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-                <input type="text" value={accountId} onChange={(e) => setAccountId(e.target.value)} placeholder="Cloudflare Account ID" className="h-10 px-3 rounded-lg border wb-border wb-panel text-xs font-mono wb-ink" />
-                <input type="text" value={databaseId} onChange={(e) => setDatabaseId(e.target.value)} placeholder="D1 Database UUID" className="h-10 px-3 rounded-lg border wb-border wb-panel text-xs font-mono wb-ink" />
-                <input type="password" value={apiToken} onChange={(e) => setApiToken(e.target.value)} placeholder="CF API Token (含 D1 Edit 权限)" className="h-10 px-3 rounded-lg border wb-border wb-panel text-xs font-mono wb-ink" />
-              </div>
-            )}
-            {dbProvider === 'turso' && (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                <input type="text" value={tursoUrl} onChange={(e) => setTursoUrl(e.target.value)} placeholder="Turso URL (libsql://your-db.turso.io)" className="h-10 px-3 rounded-lg border wb-border wb-panel text-xs font-mono wb-ink" />
-                <input type="password" value={tursoAuthToken} onChange={(e) => setTursoAuthToken(e.target.value)} placeholder="Turso Auth Token" className="h-10 px-3 rounded-lg border wb-border wb-panel text-xs font-mono wb-ink" />
-              </div>
-            )}
-            {dbProvider === 'supabase' && (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                <input type="text" value={supabaseUrl} onChange={(e) => setSupabaseUrl(e.target.value)} placeholder="Supabase Project URL (https://xxx.supabase.co)" className="h-10 px-3 rounded-lg border wb-border wb-panel text-xs font-mono wb-ink" />
-                <input type="password" value={supabaseKey} onChange={(e) => setSupabaseKey(e.target.value)} placeholder="Supabase Service Role / Anon Key" className="h-10 px-3 rounded-lg border wb-border wb-panel text-xs font-mono wb-ink" />
-              </div>
-            )}
-            {dbProvider === 'neon' && (
-              <input type="password" value={neonConnStr} onChange={(e) => setNeonConnStr(e.target.value)} placeholder="postgresql://user:pass@ep-xxx.neon.tech/neondb?sslmode=require" className="w-full h-10 px-3 rounded-lg border wb-border wb-panel text-xs font-mono wb-ink" />
-            )}
-            {dbProvider === 'upstash' && (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                <input type="text" value={upstashUrl} onChange={(e) => setUpstashUrl(e.target.value)} placeholder="Upstash Redis REST URL (https://xxx.upstash.io)" className="h-10 px-3 rounded-lg border wb-border wb-panel text-xs font-mono wb-ink" />
-                <input type="password" value={upstashToken} onChange={(e) => setUpstashToken(e.target.value)} placeholder="Upstash REST Token" className="h-10 px-3 rounded-lg border wb-border wb-panel text-xs font-mono wb-ink" />
-              </div>
-            )}
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <button
-                type="submit"
-                disabled={savingBind || !canSubmitDb}
-                className="h-9 px-4 rounded-lg wb-accent text-xs font-medium disabled:opacity-40"
-              >
-                {savingBind ? '正在验证并初始化...' : `验证并绑定 ${activeDbMeta.label}`}
-              </button>
-              {bindingMsg && <span className="text-xs text-emerald-600 dark:text-emerald-400">{bindingMsg}</span>}
-              {bindingErr && <span className="text-xs text-red-600 dark:text-red-400">{bindingErr}</span>}
-            </div>
-          </form>
-
-          {/* Multi-Cloud Storage Bucket Binding Form */}
-          <form onSubmit={handleBindBucket} className="rounded-xl border wb-border p-4 space-y-3 wb-bg">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-semibold wb-ink">选择并绑定对象存储桶（R2 · 阿里云 OSS · 腾讯云 COS · AWS S3 · MinIO）</h3>
-                <p className="text-xs wb-muted">
-                  Endpoint 参考：<code className="font-mono">{activeBucketPreset.endpointHint}</code> · 默认签名模式：<code className="font-mono">{s3Style}</code>
-                </p>
-              </div>
-              {bucketStatus.configured && (
-                <button
-                  type="button"
-                  onClick={handleUnbindBucket}
-                  className="h-8 px-3 rounded-lg border wb-border wb-panel text-xs wb-muted hover:wb-ink"
-                >
-                  清除存储桶配置
-                </button>
-              )}
-            </div>
-
-            <div className="flex flex-wrap gap-1.5">
-              {BUCKET_PRESETS.map((b) => (
-                <button
-                  key={b.id}
-                  type="button"
-                  onClick={() => applyBucketPreset(b.id)}
-                  className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
-                    bucketPreset === b.id ? 'border-blue-600 wb-tint wb-accent-text' : 'wb-border wb-panel wb-ink'
-                  }`}
-                >
-                  {b.label}
-                </button>
-              ))}
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
-              <input
-                type="text"
-                value={s3Endpoint}
-                onChange={(e) => setS3Endpoint(e.target.value)}
-                placeholder={activeBucketPreset.endpointHint}
-                className="lg:col-span-2 h-10 px-3 rounded-lg border wb-border wb-panel text-xs font-mono wb-ink"
-              />
-              <input
-                type="text"
-                value={s3Bucket}
-                onChange={(e) => setS3Bucket(e.target.value)}
-                placeholder="Bucket 名称"
-                className="h-10 px-3 rounded-lg border wb-border wb-panel text-xs font-mono wb-ink"
-              />
-              <input
-                type="text"
-                value={s3AccessKey}
-                onChange={(e) => setS3AccessKey(e.target.value)}
-                placeholder="Access Key ID"
-                className="h-10 px-3 rounded-lg border wb-border wb-panel text-xs font-mono wb-ink"
-              />
-              <input
-                type="password"
-                value={s3SecretKey}
-                onChange={(e) => setS3SecretKey(e.target.value)}
-                placeholder="Secret Access Key"
-                className="h-10 px-3 rounded-lg border wb-border wb-panel text-xs font-mono wb-ink"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  value={s3Region}
-                  onChange={(e) => setS3Region(e.target.value)}
-                  placeholder="Region (auto)"
-                  className="w-28 h-9 px-2.5 rounded-lg border wb-border wb-panel text-xs font-mono wb-ink"
-                />
-                <select
-                  value={s3Style}
-                  onChange={(e) => setS3Style(e.target.value as S3AddressingStyle)}
-                  className="h-9 px-2.5 rounded-lg border wb-border wb-panel text-xs wb-ink"
-                  title="S3 URL 访问样式（OSS/COS 用 Virtual-Hosted，R2/MinIO 用 Path-Style）"
-                >
-                  <option value="path">Path-Style (R2 / MinIO / B2)</option>
-                  <option value="virtual">Virtual-Hosted (阿里云 OSS / 腾讯云 COS / AWS)</option>
-                </select>
-                <button
-                  type="submit"
-                  disabled={savingBucket || !s3Endpoint.trim() || !s3Bucket.trim() || !s3AccessKey.trim() || !s3SecretKey.trim()}
-                  className="h-9 px-4 rounded-lg wb-accent text-xs font-medium disabled:opacity-40"
-                >
-                  {savingBucket ? '验证存储桶...' : '验证并绑定存储桶'}
-                </button>
-              </div>
-              {bucketMsg && <span className="text-xs text-emerald-600 dark:text-emerald-400">{bucketMsg}</span>}
-              {bucketErr && <span className="text-xs text-red-600 dark:text-red-400">{bucketErr}</span>}
-            </div>
-          </form>
+          </div>
 
           {/* Saved Images & Files Table with Storage Location */}
           <div className="space-y-3">

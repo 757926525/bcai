@@ -35,6 +35,7 @@ import { GitHubWorkspace } from './components/GitHubWorkspace';
 import { ImageWorkspace, SaveImageResult } from './components/ImageWorkspace';
 import { ModelLimitModal } from './components/ModelLimitModal';
 import { ModelSelectorPopover } from './components/ModelSelectorPopover';
+import { RepoPendingSavePayload, RepoSaveConfirmModal } from './components/RepoSaveConfirmModal';
 import { SettingsModal } from './components/SettingsModal';
 import { ProjectWritePhase } from './components/StatusIndicator';
 import {
@@ -47,17 +48,20 @@ import { probeProviderConnection, streamChatCompletion, StreamHttpError } from '
 import {
   BucketStatusInfo,
   ChatAttachment,
+  CodingFeaturesConfig,
   ConnectorItem,
   Conversation,
   DbStatusInfo,
   ExternalProvider,
   GeneratedImageCard,
   GitProviderType,
+  GitRepo,
   GitUser,
   LayoutMode,
   ModelOption,
   ProviderStatusInfo,
   PublicConfig,
+  RepoInspectionSummary,
   SavedAsset,
   SyncStatusInfo,
   ThemeId,
@@ -69,6 +73,7 @@ import {
   hasUnclosedCodeFence,
   hasUnclosedThinkBlock,
   LANG_EXT_MAP,
+  suggestCodeFilename,
   trimContinuationPrefix,
 } from './utils/codeBlocks';
 import { formatTimeShort, loadLocalJson, saveLocalJson, uid } from './utils/format';
@@ -84,6 +89,15 @@ const LS_THEME_ID = 'bcai.themeId.v3';
 const LS_LAYOUT_MODE = 'bcai.layoutMode.v3';
 const LS_TARGET_REPO = 'bcai.targetRepo.v3';
 const LS_AUTO_CONTINUE = 'bcai.autoContinue.v1';
+const LS_CODING_FEATURES = 'bcai.codingFeatures.v1';
+
+const DEFAULT_CODING_FEATURES: CodingFeaturesConfig = {
+  preWritePlanAsk: true,
+  autoCollapseCode: true,
+  changeReport: true,
+  inspectRepoOnConnect: true,
+  confirmBeforeRepoSave: true,
+};
 
 function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -388,6 +402,9 @@ export default function App() {
   const [deployModalOpen, setDeployModalOpen] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [pendingRepoCode, setPendingRepoCode] = useState<{ code: string; lang: string; filename?: string } | null>(null);
+  const [pendingRepoSaveModal, setPendingRepoSaveModal] = useState<RepoPendingSavePayload | null>(null);
+  const [savingRepoFiles, setSavingRepoFiles] = useState(false);
+  const [gitRepos, setGitRepos] = useState<GitRepo[]>([]);
   const [connectors, setConnectors] = useState<ConnectorItem[]>([]);
   const [gatePw, setGatePw] = useState('');
   const [gateErr, setGateErr] = useState('');
@@ -405,6 +422,10 @@ export default function App() {
   const [activeStreamModel, setActiveStreamModel] = useState<string>('');
   const [streamStartedAt, setStreamStartedAt] = useState<number | null>(null);
   const [autoContinue, setAutoContinue] = useState<boolean>(() => loadLocalJson<boolean>(LS_AUTO_CONTINUE, true));
+  const [codingFeatures, setCodingFeatures] = useState<CodingFeaturesConfig>(() => ({
+    ...DEFAULT_CODING_FEATURES,
+    ...loadLocalJson<Partial<CodingFeaturesConfig>>(LS_CODING_FEATURES, {}),
+  }));
   const [autoContinueRound, setAutoContinueRound] = useState<number>(0);
   const [completenessDetail, setCompletenessDetail] = useState<string>('');
   const [limitAlertState, setLimitAlertState] = useState<{
@@ -418,6 +439,12 @@ export default function App() {
   useEffect(() => {
     saveLocalJson(LS_AUTO_CONTINUE, autoContinue);
   }, [autoContinue]);
+
+  useEffect(() => {
+    saveLocalJson(LS_CODING_FEATURES, codingFeatures);
+  }, [codingFeatures]);
+
+  const allowNonAdminCode = publicConfig?.allowNonAdminCode ?? true;
 
   // Debounce localStorage writes while streaming at high token throughput; flush immediately when idle
   useEffect(() => {
@@ -546,8 +573,14 @@ export default function App() {
     refreshConnectors();
     (async () => {
       try {
+        const headers: Record<string, string> = {};
+        if (gitState.token) {
+          headers['x-git-token'] = gitState.token;
+          if (gitState.provider === 'github') headers['x-github-token'] = gitState.token;
+        }
         const r = await fetch(
-          `/api/git/status?provider=${gitState.provider}&hostUrl=${encodeURIComponent(gitState.hostUrl)}`
+          `/api/git/status?provider=${gitState.provider}&hostUrl=${encodeURIComponent(gitState.hostUrl)}`,
+          { headers }
         );
         if (r.ok) {
           const d = (await r.json()) as { connected: boolean; user?: GitUser };
@@ -555,11 +588,21 @@ export default function App() {
             setGitState((prev) => ({ ...prev, user: d.user || prev.user }));
           }
         }
+        if (gitState.user || gitState.token) {
+          const rr = await fetch(
+            `/api/git/repos?provider=${gitState.provider}&hostUrl=${encodeURIComponent(gitState.hostUrl)}`,
+            { headers }
+          );
+          if (rr.ok) {
+            const rd = (await rr.json()) as { repos?: GitRepo[] };
+            if (Array.isArray(rd.repos)) setGitRepos(rd.repos);
+          }
+        }
       } catch {
         // ignore
       }
     })();
-  }, [isAdmin, gitState.provider, gitState.hostUrl, refreshStorageStatuses, refreshConnectors]);
+  }, [isAdmin, gitState.provider, gitState.hostUrl, gitState.token, gitState.user, refreshStorageStatuses, refreshConnectors]);
 
   useEffect(() => {
     if (isAdmin && mode !== 'connectors') {
@@ -782,13 +825,29 @@ export default function App() {
     handleSelectModelForConv(activeConv.id, modelId, providerId);
   };
 
-  const buildSystemPrompt = (conv: Conversation): string => {
+  const buildSystemPrompt = (conv: Conversation, options?: { askPlanFirst?: boolean }): string => {
     let systemPrompt = SYSTEM_PROMPTS[conv.mode];
     if (conv.repoFullName) {
       systemPrompt += `\n当前关联仓库: ${conv.repoFullName}，分支: ${conv.repoBranch || 'main'}`;
     }
+    if (conv.repoInspection) {
+      const ins = conv.repoInspection;
+      systemPrompt +=
+        `\n【关联仓库结构巡检报告】共 ${ins.fileCount} 个文件` +
+        (ins.frameworks.length > 0 ? `，识别技术栈：${ins.frameworks.join(', ')}` : '') +
+        (ins.topDirs.length > 0 ? `，顶级目录：${ins.topDirs.join(', ')}` : '') +
+        (ins.keyFiles.length > 0 ? `，关键配置/入口文件：${ins.keyFiles.slice(0, 12).join(', ')}` : '') +
+        (ins.manifestSummary ? `\n项目配置摘要：${ins.manifestSummary}` : '');
+    }
     if (conv.attachedFilePath && conv.attachedFileContent) {
       systemPrompt += `\n附带文件 (${conv.attachedFilePath}):\n\`\`\`\n${conv.attachedFileContent.slice(0, 18000)}\n\`\`\``;
+    }
+    if (options?.askPlanFirst) {
+      systemPrompt +=
+        `\n\n【写前计划确认模式已开启】在直接编写完整项目代码前，请先执行以下两步：` +
+        `\n1. 用清晰简洁的条目拟定【项目实施计划】（核心架构、文件目录清单、交互与关键边界）；` +
+        `\n2. 向用户提出 2~3 个聚焦的关键确认问题（如交互偏好、视觉风格或功能取舍）；` +
+        `\n3. 本轮回复**暂不输出大段完整源码**，并在回复最后一行单独输出标记 \`[WAITING_PLAN_CONFIRM]\`，等待用户确认计划或补充回答。`;
     }
     return systemPrompt;
   };
@@ -925,6 +984,7 @@ export default function App() {
       provider,
       messages: promptMessages,
       temperature: settings.temperature,
+      mode: convMode,
       signal: ac.signal,
       callbacks: {
         onMeta: (meta) => {
@@ -1185,8 +1245,28 @@ export default function App() {
     });
   };
 
-  const handleSendMessage = async (text: string, attachments?: ChatAttachment[]) => {
+  const shouldAskPlanFirst = (conv: Conversation, userText: string, skipPlanAsk?: boolean): boolean => {
+    if (!codingFeatures.preWritePlanAsk || skipPlanAsk) return false;
+    if (conv.mode !== 'code' && conv.mode !== 'repo') return false;
+    const clean = userText.trim();
+    if (clean.length < 6 || /^(你好|hi|hello|在吗|测试)$/i.test(clean)) return false;
+    if (conv.messages.some((m) => m.role === 'assistant' && (m.content.includes('```') || m.content.includes('[WAITING_PLAN_CONFIRM]')))) {
+      return false;
+    }
+    return true;
+  };
+
+  const handleSendMessage = async (
+    text: string,
+    attachments?: ChatAttachment[],
+    sendOptions?: { skipPlanAsk?: boolean }
+  ) => {
     if (!activeConv || isStreaming) return;
+    if (activeConv.mode === 'code' && !allowNonAdminCode && !isAdmin) {
+      showToast('管理员已关闭非管理员编程功能，请先登录管理员账号');
+      setAuthModalOpen(true);
+      return;
+    }
     if (activeConv.status === 'paused') {
       showToast('当前会话已暂停，请先点击右上角“恢复会话”按钮后再发送');
       return;
@@ -1223,7 +1303,8 @@ export default function App() {
       )
     );
 
-    const systemPrompt = buildSystemPrompt(activeConv);
+    const askPlanFirst = shouldAskPlanFirst(activeConv, text, sendOptions?.skipPlanAsk);
+    const systemPrompt = buildSystemPrompt(activeConv, { askPlanFirst });
     const historyBeforeAssistant = nextMessages.map((m) => ({
       role: m.role,
       content: m.content,
@@ -1245,6 +1326,14 @@ export default function App() {
         historyBeforeAssistant,
       }
     );
+  };
+
+  const handleConfirmPlanAndWrite = (planContent: string, skipPlan = false) => {
+    if (!activeConv || isStreaming) return;
+    const prompt = skipPlan
+      ? '请跳过计划确认，直接按原始需求编写完整可运行的项目全部源码（每个文件使用 ```lang path 格式且不得省略）。'
+      : `我已确认上述实施方案（${planContent.slice(0, 120).replace(/\s+/g, ' ')}…），请立即严格按计划完整编写项目全部代码文件，确保每个代码块闭合且可直接运行。`;
+    void handleSendMessage(prompt, undefined, { skipPlanAsk: true });
   };
 
   const handleRetryLastUser = async (
@@ -1628,6 +1717,28 @@ export default function App() {
     }
   };
 
+  const handleToggleNonAdminCode = async (enabled: boolean) => {
+    const res = await fetch('/api/auth/non-admin-code', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      allowNonAdminCode?: boolean;
+      message?: string;
+      error?: string;
+    };
+    if (!res.ok) {
+      showToast(data.error || '切换非管理员编程开关失败');
+      throw new Error(data.error || '切换非管理员编程开关失败');
+    }
+    setPublicConfig((prev) =>
+      prev ? { ...prev, allowNonAdminCode: Boolean(data.allowNonAdminCode) } : prev
+    );
+    showToast(data.message || (enabled ? '已开启非管理员编程功能' : '已关闭非管理员编程功能'));
+  };
+
   // Login Gate & Connector Code Save Handlers
   const handleToggleLoginGate = async (enabled: boolean, initialPassword?: string) => {
     const res = await fetch('/api/auth/login-gate', {
@@ -1785,6 +1896,290 @@ export default function App() {
     showToast(`已断开 ${provider.toUpperCase()} 授权连接`);
   };
 
+  const getGitHeadersObj = useCallback((): Record<string, string> => {
+    const h: Record<string, string> = { 'content-type': 'application/json' };
+    if (gitState.token) {
+      h['x-git-token'] = gitState.token;
+      if (gitState.provider === 'github') h['x-github-token'] = gitState.token;
+    }
+    return h;
+  }, [gitState.token, gitState.provider]);
+
+  const inspectRepository = useCallback(
+    async (
+      repoFullName: string,
+      branch: string,
+      providerOverride?: GitProviderType,
+      hostOverride?: string
+    ): Promise<RepoInspectionSummary | null> => {
+      const p = providerOverride || gitState.provider;
+      const h = hostOverride || gitState.hostUrl;
+      const headers = getGitHeadersObj();
+      try {
+        const res = await fetch(
+          `/api/git/tree?provider=${p}&hostUrl=${encodeURIComponent(h)}&repo=${encodeURIComponent(repoFullName)}&branch=${encodeURIComponent(branch)}`,
+          { headers }
+        );
+        if (!res.ok) return null;
+        const data = (await res.json()) as { tree?: Array<{ path: string; type: string }> };
+        const items = Array.isArray(data.tree) ? data.tree : [];
+        const blobs = items.filter((i) => i.type === 'blob').map((i) => i.path);
+        const dirs = Array.from(
+          new Set(blobs.filter((b) => b.includes('/')).map((b) => b.split('/')[0]))
+        ).slice(0, 10);
+        const keyNames = new Set([
+          'package.json',
+          'tsconfig.json',
+          'vite.config.ts',
+          'vite.config.js',
+          'next.config.js',
+          'next.config.mjs',
+          'wrangler.toml',
+          'Dockerfile',
+          'schema.sql',
+          'server.ts',
+          'README.md',
+          'requirements.txt',
+          'go.mod',
+          'Cargo.toml',
+          'index.html',
+        ]);
+        const keyFiles = blobs.filter((b) => keyNames.has(b) || b.startsWith('src/App.') || b === 'src/main.tsx').slice(0, 16);
+        const frameworks = new Set<string>();
+        if (blobs.some((b) => b.endsWith('.ts') || b.endsWith('.tsx'))) frameworks.add('TypeScript');
+        if (blobs.some((b) => b.endsWith('.tsx') || b.endsWith('.jsx'))) frameworks.add('React');
+        if (blobs.includes('wrangler.toml')) frameworks.add('Cloudflare Workers/Pages');
+        if (blobs.includes('Dockerfile')) frameworks.add('Docker');
+        if (blobs.includes('requirements.txt') || blobs.some((b) => b.endsWith('.py'))) frameworks.add('Python');
+        if (blobs.includes('go.mod')) frameworks.add('Go');
+        if (blobs.includes('Cargo.toml')) frameworks.add('Rust');
+        if (blobs.some((b) => b.endsWith('.sql'))) frameworks.add('SQL');
+
+        let manifestSummary = '';
+        if (blobs.includes('package.json')) {
+          try {
+            const pkgRes = await fetch(
+              `/api/git/file?provider=${p}&hostUrl=${encodeURIComponent(h)}&repo=${encodeURIComponent(repoFullName)}&branch=${encodeURIComponent(branch)}&path=${encodeURIComponent('package.json')}`,
+              { headers }
+            );
+            if (pkgRes.ok) {
+              const pkgJson = (await pkgRes.json()) as { content?: string };
+              const parsed = JSON.parse(pkgJson.content || '{}') as {
+                name?: string;
+                dependencies?: Record<string, string>;
+                devDependencies?: Record<string, string>;
+              };
+              const deps = { ...(parsed.dependencies || {}), ...(parsed.devDependencies || {}) };
+              if (deps.react) frameworks.add('React');
+              if (deps.next) frameworks.add('Next.js');
+              if (deps.vite) frameworks.add('Vite');
+              if (deps.tailwindcss || deps['@tailwindcss/vite']) frameworks.add('Tailwind CSS');
+              if (deps.express) frameworks.add('Express');
+              const depList = Object.keys(deps).slice(0, 12).join(', ');
+              manifestSummary = `${parsed.name || repoFullName} 依赖: ${depList}`;
+            }
+          } catch {
+            // ignore package.json parse errors
+          }
+        }
+
+        return {
+          repoFullName,
+          branch,
+          fileCount: blobs.length,
+          frameworks: Array.from(frameworks),
+          topDirs: dirs,
+          keyFiles,
+          manifestSummary: manifestSummary || undefined,
+          inspectedAt: new Date().toISOString(),
+        };
+      } catch {
+        return null;
+      }
+    },
+    [gitState.provider, gitState.hostUrl, getGitHeadersObj]
+  );
+
+  const handleConnectConvRepo = async (repoInput: string, branchInput?: string) => {
+    if (!activeConv) return;
+    const cleanRepo = parseRepoSlug(repoInput);
+    const matched = gitRepos.find((r) => r.full_name === cleanRepo);
+    const targetBranch = (branchInput || '').trim() || matched?.default_branch || gitState.branch || 'main';
+    const convId = activeConv.id;
+
+    setConversations((prev) =>
+      prev.map((c) =>
+        c.id === convId
+          ? {
+              ...c,
+              repoFullName: cleanRepo,
+              repoBranch: targetBranch,
+              repoProvider: gitState.provider,
+              repoHostUrl: gitState.hostUrl,
+              repoInspection: undefined,
+              updatedAt: new Date().toISOString(),
+            }
+          : c
+      )
+    );
+
+    if (codingFeatures.inspectRepoOnConnect) {
+      const summary = await inspectRepository(cleanRepo, targetBranch);
+      if (summary) {
+        setConversations((prev) =>
+          prev.map((c) => (c.id === convId ? { ...c, repoInspection: summary } : c))
+        );
+        showToast(`已连接仓库 ${cleanRepo}@${targetBranch}，扫描完成（${summary.fileCount} 个文件）`);
+        return;
+      }
+    }
+    showToast(`当前会话已绑定仓库 ${cleanRepo}@${targetBranch}`);
+  };
+
+  const handleInspectConvRepo = async () => {
+    if (!activeConv?.repoFullName) return;
+    const branch = activeConv.repoBranch || gitState.branch || 'main';
+    const summary = await inspectRepository(
+      activeConv.repoFullName,
+      branch,
+      activeConv.repoProvider || gitState.provider,
+      activeConv.repoHostUrl || gitState.hostUrl
+    );
+    if (!summary) {
+      showToast('仓库目录扫描失败，请确认已授权或仓库不为空');
+      return;
+    }
+    setConversations((prev) =>
+      prev.map((c) => (c.id === activeConv.id ? { ...c, repoInspection: summary } : c))
+    );
+    showToast(`仓库巡检更新完成：共 ${summary.fileCount} 个文件`);
+  };
+
+  const handleDisconnectConvRepo = () => {
+    if (!activeConv) return;
+    setConversations((prev) =>
+      prev.map((c) =>
+        c.id === activeConv.id
+          ? {
+              ...c,
+              repoFullName: undefined,
+              repoBranch: undefined,
+              repoProvider: undefined,
+              repoHostUrl: undefined,
+              repoInspection: undefined,
+              attachedFilePath: undefined,
+              attachedFileContent: undefined,
+              updatedAt: new Date().toISOString(),
+            }
+          : c
+      )
+    );
+    showToast('当前会话已断开关联的代码仓库');
+  };
+
+  const executeBatchPushToRepo = async (payload: RepoPendingSavePayload) => {
+    const provider = activeConv?.repoProvider || gitState.provider;
+    const hostUrl = activeConv?.repoHostUrl || gitState.hostUrl;
+    const headers = getGitHeadersObj();
+    setSavingRepoFiles(true);
+    let okCount = 0;
+    const errors: string[] = [];
+
+    try {
+      for (const f of payload.files) {
+        try {
+          let sha: string | undefined;
+          const probeRes = await fetch(
+            `/api/git/file?provider=${provider}&hostUrl=${encodeURIComponent(hostUrl)}&repo=${encodeURIComponent(payload.repoFullName)}&branch=${encodeURIComponent(payload.branch)}&path=${encodeURIComponent(f.path)}`,
+            { headers }
+          );
+          if (probeRes.ok) {
+            const existing = (await probeRes.json()) as { sha?: string };
+            if (existing.sha) sha = existing.sha;
+          }
+          const putRes = await fetch('/api/git/file', {
+            method: 'PUT',
+            headers,
+            body: JSON.stringify({
+              provider,
+              hostUrl,
+              repo: payload.repoFullName,
+              branch: payload.branch,
+              path: f.path,
+              content: f.code,
+              message: payload.commitMessage || `Update ${f.path}`,
+              sha,
+            }),
+          });
+          if (!putRes.ok) {
+            const d = (await putRes.json().catch(() => ({}))) as { error?: string };
+            throw new Error(d.error || `HTTP ${putRes.status}`);
+          }
+          okCount += 1;
+        } catch (err: any) {
+          errors.push(`${f.path}: ${err?.message || '推送失败'}`);
+        }
+      }
+      if (okCount === payload.files.length) {
+        showToast(`✅ 已成功推送 ${okCount} 个文件至 ${payload.repoFullName}@${payload.branch}`);
+      } else {
+        showToast(`推送完成：成功 ${okCount}/${payload.files.length} 个（${errors[0] || ''}）`);
+      }
+    } finally {
+      setSavingRepoFiles(false);
+    }
+  };
+
+  const requestRepoSave = async (payload: RepoPendingSavePayload) => {
+    if (codingFeatures.confirmBeforeRepoSave) {
+      setPendingRepoSaveModal(payload);
+      return;
+    }
+    await executeBatchPushToRepo(payload);
+  };
+
+  const handleChatSendCodeToRepo = (code: string, lang: string, filename?: string) => {
+    const targetRepo = activeConv?.repoFullName || (gitState.user ? gitState.repo : '');
+    const targetBranch = activeConv?.repoBranch || gitState.branch || 'main';
+    if (isAdmin && (gitState.user || gitState.token) && targetRepo) {
+      const cleanPath = filename || `src/generated-${Date.now()}.${LANG_EXT_MAP[(lang || '').toLowerCase()] || lang || 'txt'}`;
+      void requestRepoSave({
+        title: '保存对话代码到仓库前确认',
+        repoFullName: targetRepo,
+        branch: targetBranch,
+        commitMessage: `feat: save ${cleanPath} via BCAI`,
+        files: [{ path: cleanPath, code, lang }],
+      });
+      return;
+    }
+    setPendingRepoCode({ code, lang, filename });
+    setMode('repo');
+    setRepoSubView('browser');
+  };
+
+  const handleChatBatchPushBlocks = (blocks: Array<{ lang: string; filename?: string; code: string }>) => {
+    const targetRepo = activeConv?.repoFullName || (gitState.user ? gitState.repo : '');
+    const targetBranch = activeConv?.repoBranch || gitState.branch || 'main';
+    if (!isAdmin || (!gitState.user && !gitState.token) || !targetRepo) {
+      showToast('请先在上方或「仓库协同」中授权连接目标仓库');
+      setMode('repo');
+      setRepoSubView('browser');
+      return;
+    }
+    const files = blocks.map((b, idx) => ({
+      path: suggestCodeFilename(b.lang, idx, b.filename),
+      code: b.code,
+      lang: b.lang,
+    }));
+    void requestRepoSave({
+      title: `批量推送 ${files.length} 个产出文件至代码仓库`,
+      repoFullName: targetRepo,
+      branch: targetBranch,
+      commitMessage: `feat: apply ${files.length} generated files via BCAI`,
+      files,
+    });
+  };
+
   const handleStartRepoChat = (
     repo: string,
     branch: string,
@@ -1802,14 +2197,17 @@ export default function App() {
     }
     const now = new Date().toISOString();
     const bestRepo = pickBestDefaultModel('repo', publicConfig, providers);
+    const convId = uid();
     const conv: Conversation = {
-      id: uid(),
+      id: convId,
       title: filePath ? `${repo.split('/')[1] || repo}: ${filePath.split('/').pop()}` : `仓库: ${repo}`,
       mode: 'repo',
       modelId: activeConv?.modelId || bestRepo.modelId,
       providerId: activeConv?.providerId || bestRepo.providerId,
       repoFullName: repo,
       repoBranch: branch,
+      repoProvider: gitState.provider,
+      repoHostUrl: gitState.hostUrl,
       attachedFilePath: filePath,
       attachedFileContent: fileContent,
       status: 'active',
@@ -1821,6 +2219,15 @@ export default function App() {
     setActiveId(conv.id);
     setMode('repo');
     setRepoSubView('chat');
+    if (codingFeatures.inspectRepoOnConnect) {
+      void inspectRepository(repo, branch).then((summary) => {
+        if (summary) {
+          setConversations((prev) =>
+            prev.map((c) => (c.id === convId ? { ...c, repoInspection: summary } : c))
+          );
+        }
+      });
+    }
   };
 
   const handleSaveProvider = (next: ExternalProvider) => {
@@ -2486,6 +2893,7 @@ export default function App() {
               targetRepoUrl={targetRepoUrl}
               selectedRepo={gitState.repo}
               selectedBranch={gitState.branch}
+              confirmBeforeRepoSave={codingFeatures.confirmBeforeRepoSave}
               onChangeProvider={(provider, hostUrl) => setGitState((prev) => ({ ...prev, provider, hostUrl, user: null, token: '' }))}
               onSaveTargetRepoUrl={handleSaveTargetRepoUrl}
               onChangeRepoBranch={(repo, branch) => setGitState((prev) => ({ ...prev, repo, branch }))}
@@ -2524,8 +2932,11 @@ export default function App() {
                 completenessDetail={completenessDetail}
                 onToggleAutoContinue={() => setAutoContinue((v) => !v)}
                 isAdmin={isAdmin}
+                allowNonAdminCode={allowNonAdminCode}
+                codingFeatures={codingFeatures}
                 isMobileLayout={isMobileLayout}
                 connectors={connectors}
+                gitRepos={gitRepos}
                 onSend={handleSendMessage}
                 onStopStream={() => abortRef.current?.abort()}
                 onTogglePauseSession={handleTogglePauseSession}
@@ -2540,12 +2951,17 @@ export default function App() {
                   )
                 }
                 onSaveCodeToDb={handleSaveCodeToDb}
-                onSendCodeToRepo={(code, lang, filename) => {
-                  setPendingRepoCode({ code, lang, filename });
-                  setRepoSubView('browser');
-                }}
+                onSendCodeToRepo={handleChatSendCodeToRepo}
+                onBatchPushBlocksToRepo={handleChatBatchPushBlocks}
                 onSaveCodeToConnector={handleSaveCodeToConnector}
                 onAppendLocalExchange={handleAppendLocalExchange}
+                onConnectConvRepo={handleConnectConvRepo}
+                onDisconnectConvRepo={handleDisconnectConvRepo}
+                onInspectConvRepo={handleInspectConvRepo}
+                onConfirmPlanAndWrite={handleConfirmPlanAndWrite}
+                onOpenAuthModal={() => setAuthModalOpen(true)}
+                onSwitchToChatMode={() => handleSwitchMode('chat')}
+                onOpenImageTab={() => handleSwitchMode('image')}
                 repoConnected={Boolean(gitState.user)}
                 onOpenRepoTab={() => setRepoSubView('browser')}
                 onOpenConnectorsTab={() => handleSwitchMode('connectors')}
@@ -2569,8 +2985,11 @@ export default function App() {
                 completenessDetail={completenessDetail}
                 onToggleAutoContinue={() => setAutoContinue((v) => !v)}
                 isAdmin={isAdmin}
+                allowNonAdminCode={allowNonAdminCode}
+                codingFeatures={codingFeatures}
                 isMobileLayout={isMobileLayout}
                 connectors={connectors}
+                gitRepos={gitRepos}
                 onSend={handleSendMessage}
                 onStopStream={() => abortRef.current?.abort()}
                 onTogglePauseSession={handleTogglePauseSession}
@@ -2585,13 +3004,17 @@ export default function App() {
                   )
                 }
                 onSaveCodeToDb={handleSaveCodeToDb}
-                onSendCodeToRepo={(code, lang, filename) => {
-                  setPendingRepoCode({ code, lang, filename });
-                  setMode('repo');
-                  setRepoSubView('browser');
-                }}
+                onSendCodeToRepo={handleChatSendCodeToRepo}
+                onBatchPushBlocksToRepo={handleChatBatchPushBlocks}
                 onSaveCodeToConnector={handleSaveCodeToConnector}
                 onAppendLocalExchange={handleAppendLocalExchange}
+                onConnectConvRepo={handleConnectConvRepo}
+                onDisconnectConvRepo={handleDisconnectConvRepo}
+                onInspectConvRepo={handleInspectConvRepo}
+                onConfirmPlanAndWrite={handleConfirmPlanAndWrite}
+                onOpenAuthModal={() => setAuthModalOpen(true)}
+                onSwitchToChatMode={() => handleSwitchMode('chat')}
+                onOpenImageTab={() => handleSwitchMode('image')}
                 repoConnected={Boolean(gitState.user)}
                 onOpenRepoTab={() => {
                   setMode('repo');
@@ -2623,6 +3046,8 @@ export default function App() {
         isAdmin={isAdmin}
         requireLoginGate={Boolean(publicConfig?.requireLoginGate)}
         onToggleLoginGate={handleToggleLoginGate}
+        allowNonAdminCode={allowNonAdminCode}
+        onToggleNonAdminCode={handleToggleNonAdminCode}
         onLockGateNow={handleLockGateNow}
         onAdminLoggedIn={(token) => {
           syncAdminToken(token);
@@ -2649,6 +3074,10 @@ export default function App() {
         isAdmin={isAdmin}
         requireLoginGate={Boolean(publicConfig?.requireLoginGate)}
         onToggleLoginGate={handleToggleLoginGate}
+        allowNonAdminCode={allowNonAdminCode}
+        onToggleNonAdminCode={handleToggleNonAdminCode}
+        codingFeatures={codingFeatures}
+        onUpdateCodingFeatures={setCodingFeatures}
         onLockGateNow={handleLockGateNow}
         providers={providers}
         providerStatuses={providerStatuses}
@@ -2682,6 +3111,16 @@ export default function App() {
           setActiveId(fresh.id);
           setSettingsModalOpen(false);
           showToast('已清空所有历史对话');
+        }}
+      />
+
+      <RepoSaveConfirmModal
+        pending={pendingRepoSaveModal}
+        saving={savingRepoFiles}
+        onCancel={() => setPendingRepoSaveModal(null)}
+        onConfirm={async (updated) => {
+          await executeBatchPushToRepo(updated);
+          setPendingRepoSaveModal(null);
         }}
       />
 

@@ -1,21 +1,31 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import {
+  ArrowDown,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ClipboardCheck,
   Download,
   FileArchive,
   FileCode2,
   FileText,
+  FolderGit2,
+  GitBranch,
   Image as ImageIcon,
+  Link2,
+  Lock,
   Paperclip,
   Pause,
   Play,
   Plug,
+  RefreshCw,
   Send,
+  Sparkles,
   Square,
   StickyNote,
   Trash2,
+  Unlink,
   Upload,
   X,
 } from 'lucide-react';
@@ -23,8 +33,10 @@ import { MODE_SUGGESTIONS } from '../data/models';
 import {
   ChatAttachment,
   ChatMessage,
+  CodingFeaturesConfig,
   ConnectorItem,
   Conversation,
+  GitRepo,
   ModelOption,
   ProviderStatusInfo,
 } from '../types';
@@ -53,8 +65,11 @@ interface ChatWorkspaceProps {
   completenessDetail?: string;
   onToggleAutoContinue: () => void;
   isAdmin: boolean;
+  allowNonAdminCode: boolean;
+  codingFeatures: CodingFeaturesConfig;
   isMobileLayout: boolean;
   connectors?: ConnectorItem[];
+  gitRepos?: GitRepo[];
   onSend: (text: string, attachments?: ChatAttachment[]) => void;
   onStopStream: () => void;
   onTogglePauseSession: () => void;
@@ -62,6 +77,7 @@ interface ChatWorkspaceProps {
   onClearAttachedFile: () => void;
   onSaveCodeToDb: (code: string, lang: string, filename?: string) => void;
   onSendCodeToRepo: (code: string, lang: string, filename?: string) => void;
+  onBatchPushBlocksToRepo?: (blocks: Array<{ lang: string; filename?: string; code: string }>) => void;
   onSaveCodeToConnector?: (
     connectorId: string,
     filename: string,
@@ -70,6 +86,13 @@ interface ChatWorkspaceProps {
     lang: string
   ) => Promise<{ message: string }>;
   onAppendLocalExchange?: (userText: string, assistantText: string) => void;
+  onConnectConvRepo?: (repoFullName: string, branch?: string) => Promise<void> | void;
+  onDisconnectConvRepo?: () => void;
+  onInspectConvRepo?: () => Promise<void> | void;
+  onConfirmPlanAndWrite?: (planContent: string, skipPlan?: boolean) => void;
+  onOpenAuthModal?: () => void;
+  onSwitchToChatMode?: () => void;
+  onOpenImageTab?: () => void;
   repoConnected: boolean;
   onOpenRepoTab: () => void;
   onOpenConnectorsTab?: () => void;
@@ -93,8 +116,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   completenessDetail,
   onToggleAutoContinue,
   isAdmin,
+  allowNonAdminCode,
+  codingFeatures,
   isMobileLayout,
   connectors = [],
+  gitRepos = [],
   onSend,
   onStopStream,
   onTogglePauseSession,
@@ -102,9 +128,18 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   onClearAttachedFile,
   onSaveCodeToDb,
   onSendCodeToRepo,
+  onBatchPushBlocksToRepo,
   onSaveCodeToConnector,
   onAppendLocalExchange,
+  onConnectConvRepo,
+  onDisconnectConvRepo,
+  onInspectConvRepo,
+  onConfirmPlanAndWrite,
+  onOpenAuthModal,
+  onSwitchToChatMode,
+  onOpenImageTab,
   repoConnected,
+  onOpenRepoTab,
   onOpenConnectorsTab,
   onOpenExportModal,
   onShowToast,
@@ -115,6 +150,19 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [trayTab, setTrayTab] = useState<'scratchpad' | 'downloads' | 'attachments'>('scratchpad');
   const [scratchpad, setScratchpad] = useState<string>(() => loadLocalJson(LS_SCRATCHPAD, ''));
 
+  // Per-conversation repo connect/inspect UI state
+  const [repoPickerOpen, setRepoPickerOpen] = useState(false);
+  const [repoInput, setRepoInput] = useState('');
+  const [repoBranchInput, setRepoBranchInput] = useState('');
+  const [connectingRepo, setConnectingRepo] = useState(false);
+  const [inspectExpanded, setInspectExpanded] = useState(false);
+
+  // Auto-scroll management
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const stickToBottomRef = useRef(true);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const contentListRef = useRef<HTMLDivElement>(null);
+
   // Connector save modal state
   const [connectorModalCode, setConnectorModalCode] = useState<{ code: string; lang: string; filename?: string } | null>(null);
   const [selectedConnectorId, setSelectedConnectorId] = useState('');
@@ -122,23 +170,65 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [saveTargetDir, setSaveTargetDir] = useState('bcai-code');
   const [savingToConnector, setSavingToConnector] = useState(false);
 
-  const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const touchStartYRef = useRef<number | null>(null);
+
+  const codeLockedForNonAdmin = conversation.mode === 'code' && !allowNonAdminCode && !isAdmin;
+  const effectiveRepoConnected = Boolean(conversation.repoFullName || repoConnected);
 
   useEffect(() => {
     saveLocalJson(LS_SCRATCHPAD, scratchpad);
   }, [scratchpad]);
 
-  useEffect(() => {
+  const scrollToBottom = (smooth = false) => {
     const el = scrollRef.current;
     if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
-    if (nearBottom || conversation.messages.length <= 2) {
+    if (smooth) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    } else {
       el.scrollTop = el.scrollHeight;
     }
-  }, [conversation.messages, conversation.id]);
+  };
+
+  // Always snap to bottom on conversation switch
+  useEffect(() => {
+    stickToBottomRef.current = true;
+    setShowScrollBottom(false);
+    requestAnimationFrame(() => scrollToBottom(false));
+  }, [conversation.id]);
+
+  // Keep scrolling smoothly upward when messages update or expand if user hasn't scrolled up
+  useEffect(() => {
+    if (stickToBottomRef.current) {
+      requestAnimationFrame(() => scrollToBottom(false));
+    }
+  }, [conversation.messages]);
+
+  useEffect(() => {
+    const inner = contentListRef.current;
+    if (!inner || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      if (stickToBottomRef.current) {
+        scrollToBottom(false);
+      }
+    });
+    ro.observe(inner);
+    return () => ro.disconnect();
+  }, []);
+
+  const handleViewportScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (dist <= 36) {
+      stickToBottomRef.current = true;
+      setShowScrollBottom(false);
+    } else if (dist > 90) {
+      stickToBottomRef.current = false;
+      setShowScrollBottom(true);
+    }
+  };
 
   const adjustHeight = () => {
     const el = textareaRef.current;
@@ -245,12 +335,19 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   };
 
   const handleSubmit = async () => {
+    if (codeLockedForNonAdmin) {
+      onOpenAuthModal?.();
+      return;
+    }
     if (isStreaming) {
       onStopStream();
       return;
     }
     const text = input.trim();
     if ((!text && attachments.length === 0) || conversation.status === 'paused') return;
+
+    stickToBottomRef.current = true;
+    setShowScrollBottom(false);
 
     if (text && attachments.length === 0) {
       const handled = await tryHandleSaveCommand(text);
@@ -266,6 +363,19 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     setAttachments([]);
     if (textareaRef.current) textareaRef.current.style.height = 'auto';
     onSend(text || (sendingAttachments.some((a) => a.kind === 'image') ? '请分析附带的图片。' : '请分析附带的文件内容。'), sendingAttachments);
+  };
+
+  const handleConnectConvRepoSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onConnectConvRepo || !repoInput.trim()) return;
+    setConnectingRepo(true);
+    try {
+      await onConnectConvRepo(repoInput.trim(), repoBranchInput.trim() || undefined);
+      setRepoPickerOpen(false);
+      setInspectExpanded(true);
+    } finally {
+      setConnectingRepo(false);
+    }
   };
 
   const handleSelectFiles = async (files: FileList | null) => {
@@ -470,8 +580,17 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     };
   }, [conversation.messages]);
 
+  const isPlanTurn = (msg: ChatMessage, idx: number, blocksLen: number): boolean => {
+    if (!codingFeatures.preWritePlanAsk) return false;
+    if (conversation.mode !== 'code' && conversation.mode !== 'repo') return false;
+    if (msg.role !== 'assistant' || idx !== conversation.messages.length - 1) return false;
+    if (isStreaming || msg.paused || msg.interrupted) return false;
+    if (msg.content.includes('[WAITING_PLAN_CONFIRM]')) return true;
+    return blocksLen === 0 && /(?:实施计划|实现方案|确认|请问|是否需要|技术选型|模块规划|待确认)/.test(msg.content);
+  };
+
   return (
-    <div className="flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden">
+    <div className="flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden relative">
       {/* Live Project Writing Status Indicator Lights */}
       <ProjectStatusLights
         mode={conversation.mode}
@@ -494,9 +613,225 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         canExportZip={projectMetrics.sessionBlockCount > 0}
       />
 
+      {/* Per-Conversation Repository Connection & Inspection Bar */}
+      {(conversation.mode === 'code' || conversation.mode === 'repo' || Boolean(conversation.repoFullName)) && (
+        <div className="border-b wb-border wb-bg px-3 sm:px-4 py-1.5 text-xs shrink-0">
+          <div className="max-w-3xl mx-auto flex flex-wrap items-center justify-between gap-2">
+            {conversation.repoFullName ? (
+              <>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                  <GitBranch className="w-3.5 h-3.5 wb-accent-text shrink-0" />
+                  <span className="font-mono font-medium wb-ink truncate">
+                    {conversation.repoFullName}
+                  </span>
+                  <span className="text-[11px] font-mono wb-muted shrink-0">
+                    @{conversation.repoBranch || 'main'}
+                  </span>
+                  {conversation.repoInspection && (
+                    <button
+                      type="button"
+                      onClick={() => setInspectExpanded((v) => !v)}
+                      className="px-2 py-0.5 rounded border wb-border wb-panel text-[11px] wb-accent-text inline-flex items-center gap-1 shrink-0"
+                    >
+                      <FolderGit2 className="w-3 h-3" />
+                      <span>
+                        已检查 ({conversation.repoInspection.fileCount} 文件)
+                      </span>
+                      {inspectExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {onInspectConvRepo && isAdmin && (
+                    <button
+                      type="button"
+                      onClick={onInspectConvRepo}
+                      className="h-7 px-2 rounded border wb-border wb-panel text-[11px] wb-ink hover:opacity-80 inline-flex items-center gap-1"
+                      title="重新扫描仓库结构"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>检查项目</span>
+                    </button>
+                  )}
+                  {onDisconnectConvRepo && (
+                    <button
+                      type="button"
+                      onClick={onDisconnectConvRepo}
+                      className="h-7 px-2 rounded border wb-border wb-panel text-[11px] text-red-600 dark:text-red-400 hover:opacity-80 inline-flex items-center gap-1"
+                      title="断开当前对话关联的仓库"
+                    >
+                      <Unlink className="w-3 h-3" />
+                      <span>断开仓库</span>
+                    </button>
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="flex items-center gap-2 min-w-0 wb-muted">
+                  <span className="w-2 h-2 rounded-full bg-slate-400 shrink-0" />
+                  <GitBranch className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">当前对话尚未绑定代码仓库（可单对话独立连接，连接时支持自动巡检项目结构）</span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {isAdmin && onConnectConvRepo ? (
+                    <button
+                      type="button"
+                      onClick={() => setRepoPickerOpen((v) => !v)}
+                      className="h-7 px-2.5 rounded border wb-border wb-panel text-[11px] font-medium wb-accent-text inline-flex items-center gap-1"
+                    >
+                      <Link2 className="w-3 h-3" />
+                      <span>{repoPickerOpen ? '收起连接' : '连接仓库'}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={isAdmin ? onOpenRepoTab : onOpenAuthModal}
+                      className="h-7 px-2.5 rounded border wb-border wb-panel text-[11px] wb-accent-text"
+                    >
+                      {isAdmin ? '去仓库授权' : '管理员登录后连接'}
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+
+          {repoPickerOpen && isAdmin && onConnectConvRepo && (
+            <form
+              onSubmit={handleConnectConvRepoSubmit}
+              className="max-w-3xl mx-auto mt-2 pt-2 border-t wb-border flex flex-wrap items-center gap-2"
+            >
+              {gitRepos.length > 0 && (
+                <select
+                  value={repoInput}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setRepoInput(val);
+                    const found = gitRepos.find((r) => r.full_name === val);
+                    if (found) setRepoBranchInput(found.default_branch);
+                  }}
+                  className="h-8 px-2 rounded border wb-border wb-panel text-xs font-mono wb-ink max-w-[200px]"
+                >
+                  <option value="">从已授权仓库选择...</option>
+                  {gitRepos.map((r) => (
+                    <option key={String(r.id)} value={r.full_name}>
+                      {r.full_name}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <input
+                type="text"
+                required
+                value={repoInput}
+                onChange={(e) => setRepoInput(e.target.value)}
+                placeholder="输入仓库 owner/repo"
+                className="flex-1 min-w-[160px] h-8 px-2.5 rounded border wb-border wb-panel text-xs font-mono wb-ink"
+              />
+              <input
+                type="text"
+                value={repoBranchInput}
+                onChange={(e) => setRepoBranchInput(e.target.value)}
+                placeholder="分支 (默认 main/默认)"
+                className="w-28 h-8 px-2.5 rounded border wb-border wb-panel text-xs font-mono wb-ink"
+              />
+              <button
+                type="submit"
+                disabled={connectingRepo || !repoInput.trim()}
+                className="h-8 px-3 rounded wb-accent text-xs font-medium disabled:opacity-40"
+              >
+                {connectingRepo ? '连接检查中...' : '确认连接并巡检'}
+              </button>
+            </form>
+          )}
+
+          {inspectExpanded && conversation.repoInspection && (
+            <div className="max-w-3xl mx-auto mt-2 rounded-lg border wb-border wb-panel p-2.5 space-y-1.5 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold wb-ink">
+                  仓库结构巡检报告（{conversation.repoInspection.repoFullName} · @{conversation.repoInspection.branch}）
+                </span>
+                <span className="wb-muted">巡检时间：{formatTimeShort(conversation.repoInspection.inspectedAt)}</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                <span className="px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-700 dark:text-blue-300 font-medium">
+                  共 {conversation.repoInspection.fileCount} 个文件
+                </span>
+                {conversation.repoInspection.frameworks.map((fw) => (
+                  <span key={fw} className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-mono">
+                    {fw}
+                  </span>
+                ))}
+              </div>
+              {conversation.repoInspection.topDirs.length > 0 && (
+                <div className="wb-muted font-mono truncate">
+                  目录：{conversation.repoInspection.topDirs.join(' · ')}
+                </div>
+              )}
+              {conversation.repoInspection.manifestSummary && (
+                <div className="wb-muted font-mono line-clamp-2">
+                  摘要：{conversation.repoInspection.manifestSummary}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Messages Viewport */}
-      <div ref={scrollRef} className="flex-1 overflow-y-auto px-3 sm:px-4 py-3 sm:py-5 min-w-0">
-        <div className="max-w-3xl mx-auto space-y-5 min-w-0">
+      <div
+        ref={scrollRef}
+        onScroll={handleViewportScroll}
+        className="flex-1 overflow-y-auto px-3 sm:px-4 py-3 sm:py-5 min-w-0"
+      >
+        <div ref={contentListRef} className="max-w-3xl mx-auto space-y-5 min-w-0">
+          {codeLockedForNonAdmin && (
+            <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-4 space-y-3">
+              <div className="flex items-start gap-2.5">
+                <Lock className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-1 text-xs">
+                  <div className="text-sm font-semibold text-amber-900 dark:text-amber-200">
+                    管理员已关闭「非管理员可使用编程功能」开关
+                  </div>
+                  <p className="text-amber-800 dark:text-amber-300 leading-relaxed">
+                    当前身份为非管理员访客，AI 编程区已被锁定。请先在右上角登录管理员账号解锁编程功能，或先使用「普通对话」与「AI 绘图」模式。
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2 pl-7">
+                {onOpenAuthModal && (
+                  <button
+                    type="button"
+                    onClick={onOpenAuthModal}
+                    className="h-8 px-3 rounded-lg wb-accent text-xs font-medium"
+                  >
+                    管理员登录解锁
+                  </button>
+                )}
+                {onSwitchToChatMode && (
+                  <button
+                    type="button"
+                    onClick={onSwitchToChatMode}
+                    className="h-8 px-3 rounded-lg border wb-border wb-panel text-xs wb-ink"
+                  >
+                    切换至普通对话
+                  </button>
+                )}
+                {onOpenImageTab && (
+                  <button
+                    type="button"
+                    onClick={onOpenImageTab}
+                    className="h-8 px-3 rounded-lg border wb-border wb-panel text-xs wb-ink"
+                  >
+                    前往 AI 绘图区
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           {conversation.attachedFilePath && (
             <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg border wb-border wb-panel text-xs">
               <span className="inline-flex items-center gap-1.5 wb-muted font-mono truncate">
@@ -525,8 +860,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     : '多模态文件/图片与自由流式对话'}
                 </h1>
                 <p className="text-xs sm:text-sm wb-muted max-w-lg mx-auto leading-relaxed">
-                  内置实时项目编写状态灯与防中断续写引擎；支持 HTML 在线沙盒预览、按目录导出项目 ZIP、发送{' '}
-                  <code className="font-mono">/save</code> 存入连接器。
+                  内置写前计划确认、写完自动收拢代码、项目修改报告、实时状态灯与自动续写引擎；支持 HTML 在线沙盒预览与一键保存仓库。
                 </p>
               </div>
               <div className="flex flex-col gap-2 max-w-xl mx-auto">
@@ -534,7 +868,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   <button
                     key={idx}
                     type="button"
-                    disabled={conversation.status === 'paused'}
+                    disabled={conversation.status === 'paused' || codeLockedForNonAdmin}
                     onClick={() => onSend(s)}
                     className="text-left px-3.5 sm:px-4 py-3 rounded-xl border wb-border wb-panel hover:border-blue-500 text-xs sm:text-sm wb-ink transition-colors disabled:opacity-50"
                   >
@@ -544,9 +878,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               </div>
             </div>
           ) : (
-            conversation.messages.map((m) => {
+            conversation.messages.map((m, idx) => {
               const blocks = m.role === 'assistant' ? extractCodeBlocks(m.content || '') : [];
               const isStreamingThis = isStreaming && m.id === lastMessage?.id;
+              const showPlanActions = isPlanTurn(m, idx, blocks.length);
+              const totalBlockLines = blocks.reduce((acc, b) => acc + (b.code ? b.code.split('\n').length : 0), 0);
+
               return (
                 <div
                   key={m.id}
@@ -634,12 +971,92 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       <MarkdownRenderer
                         content={m.content}
                         isStreamingMessage={isStreamingThis}
+                        autoCollapseCode={codingFeatures.autoCollapseCode}
                         siblingBlocks={blocks}
                         onSaveCodeToDb={isAdmin ? onSaveCodeToDb : undefined}
                         onSendCodeToRepo={isAdmin ? onSendCodeToRepo : undefined}
                         onSaveCodeToConnector={isAdmin && onSaveCodeToConnector ? openConnectorPicker : undefined}
-                        repoConnected={repoConnected}
+                        repoConnected={effectiveRepoConnected}
                       />
+
+                      {/* Pre-write Plan Confirmation Quick Action Bar */}
+                      {showPlanActions && onConfirmPlanAndWrite && (
+                        <div className="rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50/70 dark:bg-blue-950/30 p-3 space-y-2">
+                          <div className="flex items-center gap-1.5 text-xs font-semibold text-blue-900 dark:text-blue-200">
+                            <Sparkles className="w-3.5 h-3.5" />
+                            <span>方案计划已拟定，请确认后开始编写完整项目代码（或在下方输入补充要求）</span>
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              onClick={() => onConfirmPlanAndWrite(m.content, false)}
+                              className="h-8 px-3 rounded-lg wb-accent text-xs font-medium inline-flex items-center gap-1"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>确认计划并生成完整代码</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => textareaRef.current?.focus()}
+                              className="h-8 px-3 rounded-lg border wb-border wb-panel text-xs wb-ink"
+                            >
+                              补充需求 / 回答问题
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onConfirmPlanAndWrite(m.content, true)}
+                              className="h-8 px-3 rounded-lg border wb-border wb-panel text-xs wb-muted hover:wb-ink"
+                            >
+                              跳过计划直出代码
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Change & Output Report Card after code generation */}
+                      {codingFeatures.changeReport && !isStreamingThis && blocks.length > 0 && (
+                        <div className="rounded-xl border wb-border wb-bg p-3 space-y-2 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="inline-flex items-center gap-1.5 font-semibold wb-ink">
+                              <ClipboardCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                              <span>代码产出与修改报告</span>
+                            </div>
+                            <span className="text-[11px] wb-muted tabular-nums">
+                              共写入 {blocks.length} 个文件 · 合计 {totalBlockLines} 行 ·{' '}
+                              {blocks.some((b) => !b.closed) ? '含未闭合模块（可点续写）' : '全部代码完整闭合'}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {blocks.map((b, bIdx) => {
+                              const fName = suggestCodeFilename(b.lang, bIdx, b.filename);
+                              const lines = b.code ? b.code.split('\n').length : 0;
+                              return (
+                                <span
+                                  key={bIdx}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border wb-border wb-panel text-[11px] font-mono wb-ink"
+                                >
+                                  <span className={`w-1.5 h-1.5 rounded-full ${b.closed ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+                                  <span>{fName}</span>
+                                  <span className="wb-muted">({lines}行)</span>
+                                </span>
+                              );
+                            })}
+                          </div>
+                          {isAdmin && effectiveRepoConnected && onBatchPushBlocksToRepo && (
+                            <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t wb-border">
+                              <button
+                                type="button"
+                                onClick={() => onBatchPushBlocksToRepo(blocks)}
+                                className="h-7 px-2.5 rounded-lg wb-accent text-[11px] font-medium inline-flex items-center gap-1"
+                              >
+                                <GitBranch className="w-3 h-3" />
+                                <span>批量保存到已连接仓库</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       {m.content && (
                         <div className="pt-2 border-t wb-border flex flex-wrap items-center justify-between gap-2 text-[11px] wb-muted">
                           <span>
@@ -665,6 +1082,23 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           )}
         </div>
       </div>
+
+      {/* Floating Scroll-to-Bottom Button when user scrolls up */}
+      {showScrollBottom && (
+        <button
+          type="button"
+          onClick={() => {
+            stickToBottomRef.current = true;
+            setShowScrollBottom(false);
+            scrollToBottom(true);
+          }}
+          className="absolute right-4 sm:right-6 bottom-36 sm:bottom-40 z-20 h-9 px-3 rounded-full border wb-border wb-panel shadow-lg text-xs font-medium wb-ink inline-flex items-center gap-1 hover:border-blue-500 transition-all"
+          title="回到底部查看最新内容"
+        >
+          <ArrowDown className="w-3.5 h-3.5 wb-accent-text" />
+          <span>回到底部</span>
+        </button>
+      )}
 
       {/* Pull-Up Handle + Composer + Bottom Action Toolbar */}
       <div className="border-t wb-border wb-bg px-2.5 sm:px-4 pb-2.5 sm:pb-3.5 pt-1 min-w-0">
@@ -889,7 +1323,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               ref={textareaRef}
               rows={1}
               value={input}
-              disabled={conversation.status === 'paused'}
+              disabled={conversation.status === 'paused' || codeLockedForNonAdmin}
               onChange={(e) => {
                 setInput(e.target.value);
                 adjustHeight();
@@ -901,7 +1335,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 }
               }}
               placeholder={
-                conversation.status === 'paused'
+                codeLockedForNonAdmin
+                  ? '管理员已关闭非管理员编程权限，请先登录管理员或切换模式'
+                  : conversation.status === 'paused'
                   ? '当前会话已暂停，请点击右上角恢复会话继续对话'
                   : isMobileLayout
                   ? '输入编程需求、/save 存代码或上传文件提问…'
@@ -912,7 +1348,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             <button
               type="button"
               onClick={handleSubmit}
-              disabled={!isStreaming && ((!input.trim() && attachments.length === 0) || conversation.status === 'paused')}
+              disabled={codeLockedForNonAdmin || (!isStreaming && ((!input.trim() && attachments.length === 0) || conversation.status === 'paused'))}
               className={`h-10 px-3.5 sm:px-4 rounded-lg text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
                 isStreaming
                   ? 'bg-amber-600 hover:bg-amber-700 text-white'

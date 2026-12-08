@@ -11,6 +11,8 @@ interface AuthPlanModalProps {
   isAdmin: boolean;
   requireLoginGate?: boolean;
   onToggleLoginGate?: (enabled: boolean, initialPassword?: string) => Promise<void>;
+  allowNonAdminCode?: boolean;
+  onToggleNonAdminCode?: (enabled: boolean) => Promise<void>;
   onLockGateNow?: () => Promise<void> | void;
   onAdminLoggedIn: (token: string, hasPw: boolean) => void;
   onAdminLoggedOut: () => void;
@@ -62,6 +64,8 @@ export const AuthPlanModal: React.FC<AuthPlanModalProps> = ({
   isAdmin,
   requireLoginGate = false,
   onToggleLoginGate,
+  allowNonAdminCode = true,
+  onToggleNonAdminCode,
   onLockGateNow,
   onAdminLoggedIn,
   onAdminLoggedOut,
@@ -71,6 +75,7 @@ export const AuthPlanModal: React.FC<AuthPlanModalProps> = ({
   const [newAdminPw, setNewAdminPw] = useState('');
   const [gateInitPw, setGateInitPw] = useState('');
   const [togglingGate, setTogglingGate] = useState(false);
+  const [togglingNonAdminCode, setTogglingNonAdminCode] = useState(false);
   const [loading, setLoading] = useState(false);
   const [savingPw, setSavingPw] = useState(false);
   const [err, setErr] = useState('');
@@ -316,6 +321,45 @@ export const AuthPlanModal: React.FC<AuthPlanModalProps> = ({
                       className="w-full h-9 px-3 rounded-lg border wb-border wb-panel text-xs wb-ink focus:outline-none"
                     />
                   )}
+                </div>
+              )}
+
+              {onToggleNonAdminCode && (
+                <div className="pt-3 border-t border-emerald-200/70 dark:border-emerald-900/60 flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs wb-ink space-y-0.5">
+                    <div className="font-semibold">非管理员可使用编程功能开关</div>
+                    <div className="wb-muted">
+                      {allowNonAdminCode
+                        ? '已开启：普通访客可正常使用 AI 编程区与对话区'
+                        : '已关闭：未登录访客无法使用 AI 编程区（仅可使用普通对话/绘图）'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={togglingNonAdminCode}
+                    onClick={async () => {
+                      setErr('');
+                      setTogglingNonAdminCode(true);
+                      try {
+                        await onToggleNonAdminCode(!allowNonAdminCode);
+                      } catch (error: any) {
+                        setErr(error?.message || '切换非管理员编程权限失败');
+                      } finally {
+                        setTogglingNonAdminCode(false);
+                      }
+                    }}
+                    className={`h-8 px-3 rounded-lg border text-xs font-medium ${
+                      allowNonAdminCode
+                        ? 'bg-emerald-600 border-emerald-600 text-white'
+                        : 'bg-amber-600 border-amber-600 text-white'
+                    } disabled:opacity-50`}
+                  >
+                    {togglingNonAdminCode
+                      ? '切换中...'
+                      : allowNonAdminCode
+                      ? '已允许 · 点击禁用'
+                      : '已禁止 · 点击允许'}
+                  </button>
                 </div>
               )}
             </div>

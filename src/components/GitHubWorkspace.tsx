@@ -19,6 +19,7 @@ import {
   UploadCloud,
 } from 'lucide-react';
 import { GitOAuthConfigSummary, GitProviderType, GitRepo, GitTreeItem, GitUser } from '../types';
+import { RepoPendingSavePayload, RepoSaveConfirmModal } from './RepoSaveConfirmModal';
 
 interface GitHubWorkspaceProps {
   gitProvider: GitProviderType;
@@ -31,6 +32,7 @@ interface GitHubWorkspaceProps {
   targetRepoUrl: string;
   selectedRepo: string;
   selectedBranch: string;
+  confirmBeforeRepoSave?: boolean;
   onChangeProvider: (provider: GitProviderType, hostUrl: string) => void;
   onSaveTargetRepoUrl: (url: string) => void;
   onChangeRepoBranch: (repo: string, branch: string) => void;
@@ -53,6 +55,7 @@ export const GitHubWorkspace: React.FC<GitHubWorkspaceProps> = ({
   targetRepoUrl,
   selectedRepo,
   selectedBranch,
+  confirmBeforeRepoSave = true,
   onChangeProvider,
   onSaveTargetRepoUrl,
   onChangeRepoBranch,
@@ -93,6 +96,8 @@ export const GitHubWorkspace: React.FC<GitHubWorkspaceProps> = ({
   const [errorMsg, setErrorMsg] = useState('');
   const [pushing, setPushing] = useState(false);
   const [syncingProject, setSyncingProject] = useState(false);
+  const [pendingConfirmSave, setPendingConfirmSave] = useState<RepoPendingSavePayload | null>(null);
+  const [pendingSyncConfirm, setPendingSyncConfirm] = useState(false);
 
   useEffect(() => {
     setTargetUrlInput(targetRepoUrl);
@@ -288,15 +293,26 @@ export const GitHubWorkspace: React.FC<GitHubWorkspaceProps> = ({
     }
   };
 
-  const handlePushFile = async () => {
-    if (!activeFilePath.trim()) {
-      setErrorMsg('请先选择或填写要提交的文件路径');
-      return;
-    }
+  const executePushFile = async (targetPath: string, targetBranch: string, targetMessage: string) => {
     setPushing(true);
     setErrorMsg('');
     setStatusMsg('');
     try {
+      let currentSha = targetPath === activeFilePath.trim() && targetBranch === selectedBranch ? fileSha : '';
+      if (!currentSha) {
+        try {
+          const check = await fetch(
+            `/api/git/file?provider=${gitProvider}&hostUrl=${encodeURIComponent(hostInput)}&repo=${encodeURIComponent(selectedRepo)}&branch=${encodeURIComponent(targetBranch)}&path=${encodeURIComponent(targetPath)}`,
+            { headers: gitHeaders() }
+          );
+          if (check.ok) {
+            const existing = (await check.json()) as { sha?: string };
+            if (existing.sha) currentSha = existing.sha;
+          }
+        } catch {
+          // ignore probe errors
+        }
+      }
       const r = await fetch('/api/git/file', {
         method: 'PUT',
         headers: gitHeaders(),
@@ -304,18 +320,19 @@ export const GitHubWorkspace: React.FC<GitHubWorkspaceProps> = ({
           provider: gitProvider,
           hostUrl: hostInput,
           repo: selectedRepo,
-          branch: selectedBranch,
-          path: activeFilePath.trim(),
+          branch: targetBranch,
+          path: targetPath,
           content: fileContent,
-          message: commitMessage.trim() || `Update ${activeFilePath}`,
-          sha: fileSha || undefined,
+          message: targetMessage || `Update ${targetPath}`,
+          sha: currentSha || undefined,
         }),
       });
       const data = (await r.json()) as { ok?: boolean; error?: string; content?: { sha?: string } };
       if (!r.ok) throw new Error(data.error || '提交推送失败');
       if (data.content?.sha) setFileSha(data.content.sha);
-      setStatusMsg(`已成功提交并推送 ${activeFilePath} 到 ${selectedRepo}@${selectedBranch}`);
-      loadBranchesAndTree(selectedRepo, selectedBranch);
+      setActiveFilePath(targetPath);
+      setStatusMsg(`已成功提交并推送 ${targetPath} 到 ${selectedRepo}@${targetBranch}`);
+      loadBranchesAndTree(selectedRepo, targetBranch);
     } catch (e: any) {
       setErrorMsg(e?.message || '推送失败');
     } finally {
@@ -323,7 +340,25 @@ export const GitHubWorkspace: React.FC<GitHubWorkspaceProps> = ({
     }
   };
 
-  const handleSyncFullProject = async () => {
+  const handlePushFile = async () => {
+    if (!activeFilePath.trim()) {
+      setErrorMsg('请先选择或填写要提交的文件路径');
+      return;
+    }
+    if (confirmBeforeRepoSave) {
+      setPendingConfirmSave({
+        title: '保存文件修改到代码仓库前确认',
+        repoFullName: selectedRepo,
+        branch: selectedBranch,
+        commitMessage: commitMessage.trim() || `Update ${activeFilePath.trim()}`,
+        files: [{ path: activeFilePath.trim(), code: fileContent }],
+      });
+      return;
+    }
+    await executePushFile(activeFilePath.trim(), selectedBranch, commitMessage.trim());
+  };
+
+  const executeSyncFullProject = async () => {
     setSyncingProject(true);
     setErrorMsg('');
     setStatusMsg('');
@@ -366,6 +401,14 @@ export const GitHubWorkspace: React.FC<GitHubWorkspaceProps> = ({
     } finally {
       setSyncingProject(false);
     }
+  };
+
+  const handleSyncFullProject = async () => {
+    if (confirmBeforeRepoSave) {
+      setPendingSyncConfirm(true);
+      return;
+    }
+    await executeSyncFullProject();
   };
 
   const handlePatSubmit = async (e: React.FormEvent) => {
@@ -866,6 +909,52 @@ export const GitHubWorkspace: React.FC<GitHubWorkspaceProps> = ({
           </div>
         </div>
       </div>
+
+      <RepoSaveConfirmModal
+        pending={pendingConfirmSave}
+        saving={pushing}
+        onCancel={() => setPendingConfirmSave(null)}
+        onConfirm={async (updated) => {
+          const first = updated.files[0];
+          if (!first) return;
+          setCommitMessage(updated.commitMessage);
+          await executePushFile(first.path, updated.branch, updated.commitMessage);
+          setPendingConfirmSave(null);
+        }}
+      />
+
+      {pendingSyncConfirm && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-3">
+          <div className="w-full max-w-md rounded-xl border wb-border wb-panel shadow-2xl p-4 space-y-3 text-xs">
+            <div className="flex items-center gap-2 text-sm font-semibold wb-ink">
+              <Shield className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              <span>确认同步本项目完整源码到仓库？</span>
+            </div>
+            <p className="wb-muted leading-relaxed">
+              即将推送当前工作台源码至 <code className="font-mono wb-ink">{selectedRepo}@{selectedBranch}</code>（{gitProvider.toUpperCase()}），已存在的文件将被本次提交覆盖更新。
+            </p>
+            <div className="flex justify-end gap-2 pt-2 border-t wb-border">
+              <button
+                type="button"
+                onClick={() => setPendingSyncConfirm(false)}
+                className="h-8 px-3 rounded-lg border wb-border wb-ink"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  setPendingSyncConfirm(false);
+                  await executeSyncFullProject();
+                }}
+                className="h-8 px-3.5 rounded-lg wb-accent font-medium"
+              >
+                确认推送整库
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

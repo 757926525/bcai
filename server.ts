@@ -80,6 +80,7 @@ interface AdminAuthStore {
   salt?: string;
   sessionSecret: string;
   requireLoginGate?: boolean;
+  allowNonAdminCode?: boolean;
   updatedAt?: string;
 }
 
@@ -135,6 +136,13 @@ function getAdminStore(): AdminAuthStore {
   };
   writeJsonFile(ADMIN_AUTH_FILE, fresh);
   return fresh;
+}
+
+function getAllowNonAdminCode(): boolean {
+  const store = getAdminStore();
+  if (typeof store.allowNonAdminCode === 'boolean') return store.allowNonAdminCode;
+  if ((process.env.ALLOW_NON_ADMIN_CODE || '').toLowerCase() === 'false') return false;
+  return true;
 }
 
 function hashPassword(password: string, salt: string): string {
@@ -292,6 +300,31 @@ function getDbConfig(): ExternalDbConfig | null {
       neonConnectionString: process.env.NEON_CONNECTION_STRING,
     };
   }
+  if (
+    process.env.PLANETSCALE_DATABASE_URL ||
+    (process.env.PLANETSCALE_HOST && process.env.PLANETSCALE_USERNAME && process.env.PLANETSCALE_PASSWORD)
+  ) {
+    return {
+      provider: 'planetscale',
+      planetscaleUrl: process.env.PLANETSCALE_DATABASE_URL,
+      planetscaleHost: process.env.PLANETSCALE_HOST,
+      planetscaleUsername: process.env.PLANETSCALE_USERNAME,
+      planetscalePassword: process.env.PLANETSCALE_PASSWORD,
+    };
+  }
+  if (
+    process.env.TIDB_DATABASE_URL ||
+    (process.env.TIDB_HOST && process.env.TIDB_USERNAME && process.env.TIDB_PASSWORD)
+  ) {
+    return {
+      provider: 'tidb',
+      tidbUrl: process.env.TIDB_DATABASE_URL,
+      tidbHost: process.env.TIDB_HOST,
+      tidbUsername: process.env.TIDB_USERNAME,
+      tidbPassword: process.env.TIDB_PASSWORD,
+      tidbDatabase: process.env.TIDB_DATABASE || 'test',
+    };
+  }
   if (process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN) {
     return {
       provider: 'upstash',
@@ -312,6 +345,35 @@ function getDbConfig(): ExternalDbConfig | null {
     }
   }
   return null;
+}
+
+function buildSafeDbSummary(cfg: ExternalDbConfig) {
+  let endpointOrHost = '';
+  try {
+    if (cfg.neonConnectionString) {
+      endpointOrHost = new URL(cfg.neonConnectionString.replace(/^postgres(ql)?:\/\//i, 'https://')).hostname;
+    } else if (cfg.planetscaleUrl) {
+      endpointOrHost = new URL(cfg.planetscaleUrl).hostname;
+    } else if (cfg.tidbUrl) {
+      endpointOrHost = new URL(cfg.tidbUrl.replace(/^mysql:\/\//i, 'https://')).hostname;
+    }
+  } catch {
+    // ignore
+  }
+  return {
+    provider: cfg.provider,
+    endpointOrHost:
+      cfg.tursoUrl ||
+      cfg.supabaseUrl ||
+      cfg.planetscaleHost ||
+      cfg.tidbHost ||
+      cfg.upstashUrl ||
+      endpointOrHost ||
+      undefined,
+    database: cfg.tidbDatabase || undefined,
+    accountId: cfg.accountId || undefined,
+    databaseId: cfg.databaseId || undefined,
+  };
 }
 
 function getBucketConfig(): S3Config | null {
@@ -589,6 +651,7 @@ async function createServer() {
       hasAdminPassword: pwInfo.hasPassword,
       usingEnvPassword: pwInfo.usingEnv,
       requireLoginGate: Boolean(store.requireLoginGate),
+      allowNonAdminCode: getAllowNonAdminCode(),
       defaultTargetRepoUrl: getDefaultTargetRepoUrl(),
       appUrl: getAppUrl(req),
       envProviders: {
@@ -678,6 +741,21 @@ async function createServer() {
       message: store.requireLoginGate
         ? '已开启全站访问限制：未登录管理员将看到登录拦截界面'
         : '已关闭全站访问限制：普通访客可直接进入编程、绘图与对话区',
+    });
+  });
+
+  app.post('/api/auth/non-admin-code', requireAdmin, (req, res) => {
+    const { enabled } = req.body as { enabled?: boolean };
+    const store = getAdminStore();
+    store.allowNonAdminCode = Boolean(enabled);
+    store.updatedAt = new Date().toISOString();
+    writeJsonFile(ADMIN_AUTH_FILE, store);
+    res.json({
+      ok: true,
+      allowNonAdminCode: store.allowNonAdminCode,
+      message: store.allowNonAdminCode
+        ? '已允许非管理员使用 AI 编程功能'
+        : '已关闭非管理员编程权限：非管理员访问 AI 编程区将被拦截',
     });
   });
 
@@ -897,6 +975,7 @@ async function createServer() {
       baseUrl,
       apiKey,
       accountId,
+      mode = 'chat',
     } = req.body as {
       model: string;
       messages: IncomingChatMessage[];
@@ -906,7 +985,15 @@ async function createServer() {
       baseUrl?: string;
       apiKey?: string;
       accountId?: string;
+      mode?: 'chat' | 'code' | 'repo';
     };
+
+    if (mode === 'code' && !getAllowNonAdminCode() && !isRequestAdmin(req)) {
+      res.status(403).json({
+        error: '管理员已关闭“非管理员可使用编程功能”开关，请先在右上角登录管理员，或切换至普通对话 / 绘图区。',
+      });
+      return;
+    }
 
     if (!model || !Array.isArray(messages)) {
       res.status(400).json({ error: '缺少 model 或 messages 参数' });
@@ -1700,6 +1787,7 @@ User prompt: ${finalPrompt}`,
         d1Bound: true,
         label: info.label,
         itemCount: info.count,
+        configSummary: buildSafeDbSummary(cfg),
       });
     } catch (err: any) {
       res.json({
@@ -1709,6 +1797,7 @@ User prompt: ${finalPrompt}`,
         d1Bound: true,
         label: `${dbProviderLabel(cfg.provider)} 连接异常: ${err?.message || '请检查凭证'}`,
         error: err?.message,
+        configSummary: buildSafeDbSummary(cfg),
       });
     }
   });
@@ -1733,6 +1822,15 @@ User prompt: ${finalPrompt}`,
       supabaseUrl: body.supabaseUrl?.trim(),
       supabaseKey: body.supabaseKey?.trim(),
       neonConnectionString: body.neonConnectionString?.trim(),
+      planetscaleUrl: body.planetscaleUrl?.trim(),
+      planetscaleHost: body.planetscaleHost?.trim(),
+      planetscaleUsername: body.planetscaleUsername?.trim(),
+      planetscalePassword: body.planetscalePassword?.trim(),
+      tidbUrl: body.tidbUrl?.trim(),
+      tidbHost: body.tidbHost?.trim(),
+      tidbUsername: body.tidbUsername?.trim(),
+      tidbPassword: body.tidbPassword?.trim(),
+      tidbDatabase: body.tidbDatabase?.trim() || 'test',
       upstashUrl: body.upstashUrl?.trim(),
       upstashToken: body.upstashToken?.trim(),
     };
@@ -1745,6 +1843,7 @@ User prompt: ${finalPrompt}`,
         provider,
         mode: provider === 'd1-http' ? 'cloudflare-d1-http' : provider,
         message: `${info.label}（已自动完成表结构校验与初始化）`,
+        configSummary: buildSafeDbSummary(cfg),
       });
     } catch (err: any) {
       res.status(400).json({ error: `${dbProviderLabel(provider)} 验证失败: ${err?.message || '未知错误'}` });
@@ -1873,6 +1972,12 @@ User prompt: ${finalPrompt}`,
         bucketName: cfg.bucket,
         itemCount: objs.length,
         label: `存储桶已连通 (${cfg.bucket})`,
+        configSummary: {
+          endpoint: cfg.endpoint,
+          region: cfg.region,
+          bucket: cfg.bucket,
+          addressingStyle: cfg.addressingStyle || 'path',
+        },
       });
     } catch (err: any) {
       res.json({
@@ -1882,6 +1987,12 @@ User prompt: ${finalPrompt}`,
         bucketName: cfg.bucket,
         label: `存储桶连接异常: ${err?.message || '请检查 Endpoint / Key'}`,
         error: err?.message,
+        configSummary: {
+          endpoint: cfg.endpoint,
+          region: cfg.region,
+          bucket: cfg.bucket,
+          addressingStyle: cfg.addressingStyle || 'path',
+        },
       });
     }
   });

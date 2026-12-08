@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   BookOpen,
+  Code2,
   ExternalLink,
   Laptop,
   Lock,
@@ -10,12 +11,14 @@ import {
   RefreshCw,
   ShieldCheck,
   Smartphone,
+  Sparkles,
   Sun,
   Trash2,
   X,
 } from 'lucide-react';
 import { PROVIDER_GUIDES, WORKBENCH_THEMES } from '../data/models';
 import {
+  CodingFeaturesConfig,
   ExternalProvider,
   LayoutMode,
   ProviderStatusInfo,
@@ -33,6 +36,10 @@ interface SettingsModalProps {
   isAdmin: boolean;
   requireLoginGate: boolean;
   onToggleLoginGate: (enabled: boolean, initialPassword?: string) => Promise<void>;
+  allowNonAdminCode: boolean;
+  onToggleNonAdminCode: (enabled: boolean) => Promise<void>;
+  codingFeatures: CodingFeaturesConfig;
+  onUpdateCodingFeatures: (next: CodingFeaturesConfig) => void;
   onLockGateNow?: () => Promise<void> | void;
   providers: ExternalProvider[];
   providerStatuses: Record<string, ProviderStatusInfo>;
@@ -61,6 +68,38 @@ const DEFAULT_BASE_BY_TYPE: Record<ProviderType, string> = {
   'openai-compatible': 'https://api.openai.com/v1',
 };
 
+const CODING_WORKFLOW_ITEMS: Array<{
+  key: keyof CodingFeaturesConfig;
+  title: string;
+  desc: string;
+}> = [
+  {
+    key: 'preWritePlanAsk',
+    title: '写项目前计划询问与确认',
+    desc: '在AI开始生成完整项目代码前，先拟定方案计划并询问关键确认问题（支持确认执行或跳过直出）。',
+  },
+  {
+    key: 'autoCollapseCode',
+    title: '写好的代码块自动收拢',
+    desc: '每段代码生成闭合后自动折叠为紧凑文件条，让出对话框阅读空间，随时可一键展开。',
+  },
+  {
+    key: 'changeReport',
+    title: '生成代码产出与修改报告',
+    desc: '回复完成后自动汇总本次生成的文件清单、行数统计、闭合状态及一键批量推送仓库按钮。',
+  },
+  {
+    key: 'inspectRepoOnConnect',
+    title: '连接仓库时自动巡检项目',
+    desc: '单对话绑定或切换仓库时自动扫描目录树、识别技术栈框架及 package.json，注入 AI 上下文。',
+  },
+  {
+    key: 'confirmBeforeRepoSave',
+    title: '保存到仓库前弹窗确认修改',
+    desc: '将代码提交至 GitHub / GitLab / Gitee 分支前先弹窗核对目标仓库、分支、路径与 Commit 说明。',
+  },
+];
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   initialTab = 'appearance',
@@ -68,6 +107,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   isAdmin,
   requireLoginGate,
   onToggleLoginGate,
+  allowNonAdminCode,
+  onToggleNonAdminCode,
+  codingFeatures,
+  onUpdateCodingFeatures,
   onLockGateNow,
   providers,
   providerStatuses,
@@ -88,6 +131,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const [tab, setTab] = useState<'providers' | 'guides' | 'appearance'>(initialTab);
   const [togglingGate, setTogglingGate] = useState(false);
+  const [togglingNonAdminCode, setTogglingNonAdminCode] = useState(false);
+  const [nonAdminCodeError, setNonAdminCodeError] = useState('');
   const [gateInitPw, setGateInitPw] = useState('');
   const [gateSwitchError, setGateSwitchError] = useState('');
 
@@ -276,6 +321,48 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
+              {/* AI Coding Workflow Toggles */}
+              <div className="rounded-xl border wb-border wb-bg p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                    <h3 className="text-sm font-semibold wb-ink">AI 编程智能工作流开关（类似 AI Studio）</h3>
+                  </div>
+                  <span className="text-[11px] wb-muted">可随时独立开启或关闭每项体验</span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {CODING_WORKFLOW_ITEMS.map((item) => {
+                    const enabled = codingFeatures[item.key];
+                    return (
+                      <div
+                        key={item.key}
+                        className="rounded-lg border wb-border wb-panel p-3 flex items-start justify-between gap-3"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="text-xs font-semibold wb-ink">{item.title}</div>
+                          <p className="text-[11px] wb-muted leading-snug">{item.desc}</p>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={enabled}
+                          onClick={() =>
+                            onUpdateCodingFeatures({ ...codingFeatures, [item.key]: !enabled })
+                          }
+                          className={`h-7 px-2.5 rounded-md border text-[11px] font-medium shrink-0 transition-colors ${
+                            enabled
+                              ? 'bg-blue-600 border-blue-600 text-white'
+                              : 'wb-bg wb-border wb-muted hover:wb-ink'
+                          }`}
+                        >
+                          {enabled ? '已开启' : '已关闭'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Theme Grid */}
               <div className="space-y-3">
                 <div>
@@ -410,6 +497,105 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {gateSwitchError && (
                   <div className="text-xs text-red-600 dark:text-red-400">{gateSwitchError}</div>
                 )}
+              </div>
+
+              {/* Non-Admin Coding Feature Toggle */}
+              <div className="rounded-xl border wb-border wb-bg p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-1 min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Code2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      <span className="text-sm font-semibold wb-ink">非管理员可使用编程功能开关</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-medium ${
+                          allowNonAdminCode
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                            : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30'
+                        }`}
+                      >
+                        {allowNonAdminCode ? '已允许访客编程' : '已禁用（仅管理员可编程）'}
+                      </span>
+                    </div>
+                    <p className="text-xs wb-muted leading-relaxed">
+                      关闭后，未登录管理员的普通访客将无法使用「AI 编程区」及后端代码生成接口（仍可使用普通对话与 AI 绘图）。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={allowNonAdminCode}
+                    disabled={togglingNonAdminCode}
+                    onClick={async () => {
+                      setNonAdminCodeError('');
+                      setTogglingNonAdminCode(true);
+                      try {
+                        await onToggleNonAdminCode(!allowNonAdminCode);
+                      } catch (err: any) {
+                        setNonAdminCodeError(err?.message || '切换非管理员编程权限失败');
+                      } finally {
+                        setTogglingNonAdminCode(false);
+                      }
+                    }}
+                    className={`h-9 px-3.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 transition-colors shrink-0 ${
+                      allowNonAdminCode
+                        ? 'bg-emerald-600 border-emerald-600 text-white hover:bg-emerald-700'
+                        : 'bg-amber-600 border-amber-600 text-white hover:bg-amber-700'
+                    } disabled:opacity-50`}
+                  >
+                    <Code2 className="w-3.5 h-3.5" />
+                    <span>
+                      {togglingNonAdminCode
+                        ? '切换中...'
+                        : allowNonAdminCode
+                        ? '已开启 · 点击关闭'
+                        : '已关闭 · 点击开启'}
+                    </span>
+                  </button>
+                </div>
+                {nonAdminCodeError && (
+                  <div className="text-xs text-red-600 dark:text-red-400">{nonAdminCodeError}</div>
+                )}
+              </div>
+
+              {/* AI Coding Workflow Toggles (Admin Settings View) */}
+              <div className="rounded-xl border wb-border wb-bg p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                    <span className="text-sm font-semibold wb-ink">AI 编程助手流程开关（写前计划 / 自动收拢 / 修改报告 / 仓库巡检 / 保存确认）</span>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {CODING_WORKFLOW_ITEMS.map((item) => {
+                    const enabled = codingFeatures[item.key];
+                    return (
+                      <div
+                        key={item.key}
+                        className="rounded-lg border wb-border wb-panel p-2.5 flex items-start justify-between gap-2.5"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="text-xs font-semibold wb-ink">{item.title}</div>
+                          <p className="text-[11px] wb-muted leading-snug">{item.desc}</p>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={enabled}
+                          onClick={() =>
+                            onUpdateCodingFeatures({ ...codingFeatures, [item.key]: !enabled })
+                          }
+                          className={`h-7 px-2.5 rounded-md border text-[11px] font-medium shrink-0 ${
+                            enabled
+                              ? 'bg-blue-600 border-blue-600 text-white'
+                              : 'wb-bg wb-border wb-muted'
+                          }`}
+                        >
+                          {enabled ? '开启' : '关闭'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
 
               {/* Header controls */}
