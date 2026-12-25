@@ -20,13 +20,34 @@ export type ProviderType =
 
 export type ModelZone = 'original' | 'free-extended';
 
-export type ConnectionState = 'unconfigured' | 'checking' | 'connected' | 'error';
+export type ConnectionState = 'unconfigured' | 'checking' | 'connected' | 'limited' | 'error';
 
 export interface ProviderStatusInfo {
   status: ConnectionState;
   latencyMs?: number;
   message: string;
   checkedAt?: string;
+}
+
+export interface ImageModelStatusInfo {
+  status: ConnectionState;
+  latencyMs?: number;
+  message: string;
+  checkedAt?: string;
+  workerCount?: number;
+  etaSeconds?: number;
+  route?: string;
+}
+
+export interface SelectableAlertModel {
+  id: string;
+  name: string;
+  providerId?: string;
+  providerLabel?: string;
+  status?: ConnectionState;
+  statusMessage?: string;
+  badge?: string;
+  quotaSummary?: string;
 }
 
 export interface ExternalProvider {
@@ -60,10 +81,21 @@ export interface ModelOption {
 
 export type ImageProviderType =
   | 'pollinations'
+  | 'aihorde'
   | 'workers-ai'
   | 'siliconflow'
   | 'huggingface'
   | 'openai-image';
+
+export interface ImageReferenceItem {
+  id: string;
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+  size?: number;
+  width?: number;
+  height?: number;
+}
 
 export interface ImageModelOption {
   id: string;
@@ -74,14 +106,19 @@ export interface ImageModelOption {
   supportsCustomSize: boolean;
   supportsNegativePrompt: boolean;
   supportsGuidance: boolean;
+  supportsImg2Img?: boolean;
+  maxReferenceImages?: number;
   requiresKey?: boolean;
+  badge?: string;
+  description?: string;
+  upstreamAlias?: string;
   quotaSummary: string;
 }
 
 export interface ExternalImageProvider {
   id: string;
   name: string;
-  providerType: 'siliconflow' | 'huggingface' | 'openai-image' | 'workers-ai';
+  providerType: 'siliconflow' | 'huggingface' | 'openai-image' | 'workers-ai' | 'aihorde';
   baseUrl: string;
   apiKey: string;
   accountId?: string;
@@ -161,6 +198,10 @@ export interface GeneratedImageCard {
   providerType?: ImageProviderType;
   stylePreset?: string;
   size?: string;
+  requestedSize?: string;
+  actualSize?: string;
+  referenceCount?: number;
+  img2imgMode?: string;
   guidance?: number;
   seed?: string;
   url: string;

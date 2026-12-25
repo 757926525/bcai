@@ -31,6 +31,11 @@ export const StatusIndicator: React.FC<StatusIndicatorProps> = ({
       label: latencyMs ? `已连接 ${latencyMs}ms` : '已连接',
       text: 'text-emerald-700 dark:text-emerald-400',
     },
+    limited: {
+      dot: 'bg-amber-500',
+      label: latencyMs ? `限流/排队 ${latencyMs}ms` : '限流/队列',
+      text: 'text-amber-700 dark:text-amber-400',
+    },
     error: {
       dot: 'bg-red-600 dark:bg-red-500',
       label: '异常',

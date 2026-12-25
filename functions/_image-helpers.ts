@@ -19,9 +19,110 @@ const KNOWN_POLLINATIONS_IMAGE_MODELS = new Set([
   'flux-3d',
   'turbo',
   'sana',
+  'klein',
+  'zimage',
   'kontext',
   'gptimage',
+  'qwen-image',
+  'qwen-image-2.1',
+  'qwen/qwen-image-2.1',
+  'black-forest-labs/flux.1-schnell',
+  'black-forest-labs/flux.2-klein-4b',
+  'tongyi-mai/z-image-turbo',
 ]);
+
+export const AI_HORDE_MODEL_MAP: Record<string, { hordeName: string; hfModel: string; pollGenModel?: string; label: string }> = {
+  'aihorde:juggernaut-xl': {
+    hordeName: 'Juggernaut XL',
+    hfModel: 'RunDiffusion/Juggernaut-XL-v9',
+    label: 'Juggernaut XL',
+  },
+  'aihorde:pony-v6-xl': {
+    hordeName: 'Pony Diffusion XL',
+    hfModel: 'LyliaEngine/Pony_Diffusion_V6_XL',
+    label: 'Pony Diffusion V6 XL',
+  },
+  'aihorde:qwen-image-2.1': {
+    hordeName: 'Qwen-Image_fp8',
+    hfModel: 'Qwen/Qwen-Image',
+    pollGenModel: 'qwen/qwen-image-2.1',
+    label: 'Qwen-Image 2.1',
+  },
+  'aihorde:dreamshaper-xl': {
+    hordeName: 'DreamShaper XL',
+    hfModel: 'Lykon/dreamshaper-xl-1-0',
+    label: 'DreamShaper XL',
+  },
+};
+
+export interface ValidatedReferenceImage {
+  name: string;
+  mimeType: string;
+  base64: string;
+  dataUrl: string;
+}
+
+export function extractDataUrlParts(dataUrl: string): { mimeType: string; base64: string } | null {
+  const m = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i.exec((dataUrl || '').trim());
+  if (!m) return null;
+  const rawMime = m[1].toLowerCase();
+  const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+  const base64 = m[2].replace(/\s+/g, '');
+  if (!base64 || base64.length < 24) return null;
+  return { mimeType, base64 };
+}
+
+export function sanitizeReferenceImages(raw: unknown, maxCount = 6): ValidatedReferenceImage[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ValidatedReferenceImage[] = [];
+  for (let i = 0; i < raw.length && out.length < maxCount; i++) {
+    const item = raw[i] as { name?: unknown; dataUrl?: unknown; mimeType?: unknown } | null;
+    if (!item || typeof item.dataUrl !== 'string') continue;
+    // Skip absurdly large data URLs (> 10MB base64)
+    if (item.dataUrl.length > 10 * 1024 * 1024) continue;
+    const parts = extractDataUrlParts(item.dataUrl);
+    if (!parts) continue;
+    out.push({
+      name: typeof item.name === 'string' && item.name.trim() ? item.name.trim().slice(0, 80) : `ref-${out.length + 1}`,
+      mimeType: parts.mimeType,
+      base64: parts.base64,
+      dataUrl: `data:${parts.mimeType};base64,${parts.base64}`,
+    });
+  }
+  return out;
+}
+
+export function base64ToUint8Array(b64: string): Uint8Array {
+  const binStr = atob(b64);
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) {
+    bytes[i] = binStr.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export function buildMultiImageFusionInstruction(
+  userPrompt: string,
+  refCount: number,
+  fusionMode: string = 'fusion'
+): string {
+  const modeRule =
+    fusionMode === 'style'
+      ? 'Keep the subject and scene requested by the user prompt, while faithfully transferring the artistic style, brushwork, color palette, lighting, and texture from the uploaded reference image(s).'
+      : fusionMode === 'subject'
+      ? 'Faithfully preserve the main character(s)/object(s), face, hair, outfit, colors, and distinct features from the uploaded reference image(s), placing them into the new scene/pose described by the user prompt.'
+      : 'Carefully analyze ALL uploaded reference images and harmoniously fuse their key subjects, appearances, clothing, colors, poses, composition, and visual style according to the user prompt.';
+
+  return `You are an expert multimodal visual prompt engineer for FLUX, SDXL, Juggernaut XL, Pony Diffusion, DreamShaper XL, and Qwen-Image.
+You are given ${refCount} reference image(s) (labeled Image 1 through Image ${refCount}) plus a user generation instruction.
+GOAL: ${modeRule}
+CRITICAL RULES:
+- Inspect EVERY single reference image (all ${refCount}) and describe concrete visual details (gender/age/species, face/hair/clothing, exact colors, objects, poses, count, spatial layout, environment, lighting, lens/medium).
+- Respect the user's explicit instruction first if it asks to change, combine, swap, or modify specific parts (e.g. "combine person from Image 1 with background of Image 2").
+- Do NOT mention "Image 1" or "reference image" in the final output — write a direct, self-contained image-generation prompt in natural English describing the final target image.
+- Keep it concise and rich (<= 140 words), single paragraph, no markdown, no explanations, no quotes.
+User instruction: ${userPrompt}`;
+}
 
 const KNOWN_WORKERS_IMAGE_PATTERNS = [
   /flux-1-schnell/i,
@@ -32,7 +133,7 @@ const KNOWN_WORKERS_IMAGE_PATTERNS = [
 ];
 
 const TEXT_ONLY_MODEL_PATTERN =
-  /^(deepseek-(chat|reasoner|coder|v\d|r\d)|gpt-(3\.5|4(?!.*image)|5|o1|o3)|claude-|grok-|moonshot-|glm-|ernie-|qwen[-/]?\d|llama[-/]?\d|mistral-|mixtral-|gemma|phi-|gemini-(?!.*image)|@cf\/(meta\/llama|qwen\/|deepseek-ai\/|ibm\/|mistral|google\/gemma)|.*-(instruct|chat|coder|reasoner|embed|embedding|whisper|tts|transcribe|live))/i;
+  /^(deepseek-(chat|reasoner|coder|v\d|r\d)|gpt-(3\.5|4(?!.*image)|5|o1|o3)|claude-|grok-|moonshot-|glm-|ernie-|qwen[-/]?(?!image)\d|llama[-/]?\d|mistral-|mixtral-|gemma|phi-|gemini-(?!.*image)|@cf\/(meta\/llama|qwen\/|deepseek-ai\/|ibm\/|mistral|google\/gemma)|.*-(instruct|chat|coder|reasoner|embed|embedding|whisper|tts|transcribe|live))/i;
 
 export function validateImageModelCapability(
   model: string,
@@ -47,12 +148,24 @@ export function validateImageModelCapability(
     };
   }
 
-  if (!['pollinations', 'workers-ai', 'siliconflow', 'huggingface', 'openai-image'].includes(providerType)) {
+  if (!['pollinations', 'aihorde', 'workers-ai', 'siliconflow', 'huggingface', 'openai-image'].includes(providerType)) {
     return {
       ok: false,
       code: 'UNSUPPORTED_IMAGE_MODEL',
-      error: `不支持的绘图引擎类型「${providerType}」，请切换至 Pollinations、CF Workers AI、硅基流动或 OpenAI Images 兼容接口。`,
+      error: `不支持的绘图引擎类型「${providerType}」，请切换至 Pollinations、内置 SDXL/Qwen、CF Workers AI、硅基流动或 OpenAI Images 兼容接口。`,
     };
+  }
+
+  if (providerType === 'aihorde') {
+    if (AI_HORDE_MODEL_MAP[trimmed]) return { ok: true };
+    if (TEXT_ONLY_MODEL_PATTERN.test(trimmed)) {
+      return {
+        ok: false,
+        code: 'UNSUPPORTED_IMAGE_MODEL',
+        error: `模型「${trimmed}」属于文本对话模型，不支持图像生成。`,
+      };
+    }
+    return { ok: true };
   }
 
   if (providerType === 'pollinations') {
@@ -64,13 +177,13 @@ export function validateImageModelCapability(
       return {
         ok: false,
         code: 'UNSUPPORTED_IMAGE_MODEL',
-        error: `模型「${trimmed}」属于文本对话模型，不支持图像生成。请切换至 Pollinations FLUX / Turbo 等生图模型。`,
+        error: `模型「${trimmed}」属于文本对话模型，不支持图像生成。请切换至 Pollinations Sana / FLUX / Turbo 等生图模型。`,
       };
     }
     return {
       ok: false,
       code: 'UNSUPPORTED_IMAGE_MODEL',
-      error: `Pollinations 暂不支持模型「${trimmed}」，请改用 flux、flux-realism、flux-anime、flux-3d 或 turbo。`,
+      error: `Pollinations 暂不支持模型「${trimmed}」，请改用 sana、flux、flux-realism、turbo、klein 或 builtin SDXL 模型。`,
     };
   }
 
@@ -90,7 +203,7 @@ export function validateImageModelCapability(
     return {
       ok: false,
       code: 'UNSUPPORTED_IMAGE_MODEL',
-      error: `模型「${trimmed}」看起来是文本/代码/语音模型，不支持图像生成功能。请改填 Kolors / FLUX / SDXL / DALL-E 等生图模型 ID。`,
+      error: `模型「${trimmed}」看起来是文本/代码/语音模型，不支持图像生成功能。请改填 Kolors / FLUX / SDXL / Qwen-Image / DALL-E 等生图模型 ID。`,
     };
   }
 
@@ -167,7 +280,12 @@ export function normalizeImageDimensions(
   let maxPixels = 1600 * 1024;
   let align = 8;
 
-  if (providerType === 'workers-ai') {
+  if (providerType === 'aihorde') {
+    minDim = 320;
+    maxDim = 1024;
+    maxPixels = 1024 * 1024;
+    align = 64;
+  } else if (providerType === 'workers-ai') {
     if (lowerModel.includes('lucid-origin') || lowerModel.includes('phoenix')) {
       maxDim = 1120;
       maxPixels = 1120 * 1120;

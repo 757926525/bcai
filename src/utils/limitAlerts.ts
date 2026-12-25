@@ -259,10 +259,12 @@ export function pickFallbackImageModel(
   builtinModels: ImageModelOption[]
 ): ImageModelOption | undefined {
   const others = builtinModels.filter((m) => m.id !== currentModelId);
-  // Prefer zero-key Pollinations models so fallback works without any extra credential
+  // Prefer verified zero-key stable Pollinations models so fallback works without any extra credential
   return (
-    others.find((m) => !m.requiresKey && m.id === 'pollinations:flux') ||
+    others.find((m) => !m.requiresKey && m.id === 'pollinations:sana') ||
+    others.find((m) => !m.requiresKey && m.id === 'pollinations:flux-realism') ||
     others.find((m) => !m.requiresKey && m.id === 'pollinations:turbo') ||
+    others.find((m) => !m.requiresKey && m.id === 'pollinations:klein') ||
     others.find((m) => !m.requiresKey) ||
     others[0]
   );

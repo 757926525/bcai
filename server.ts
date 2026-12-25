@@ -26,10 +26,14 @@ import {
   upsertExternalDbAsset,
 } from './functions/_db-adapters.ts';
 import {
+  AI_HORDE_MODEL_MAP,
+  base64ToUint8Array,
+  buildMultiImageFusionInstruction,
   classifyUpstreamImageError,
   isLlmRefusalText,
   normalizeImageDimensions,
   sanitizeNegativePromptForSafety,
+  sanitizeReferenceImages,
   validateImageModelCapability,
 } from './functions/_image-helpers.ts';
 
@@ -788,6 +792,7 @@ async function createServer() {
     [
       '/api/chat',
       '/api/image',
+      '/api/image/probe',
       '/api/providers/probe',
       '/api/deploy/source-package.zip',
       '/api/deploy/pages-package.zip',
@@ -1383,7 +1388,7 @@ async function createServer() {
     const {
       prompt,
       negativePrompt = '',
-      model = 'pollinations:flux',
+      model = 'pollinations:sana',
       providerType: rawProviderType,
       baseUrl = '',
       steps = 4,
@@ -1396,11 +1401,14 @@ async function createServer() {
       translate = true,
       accountId,
       apiKey,
+      referenceImages: rawReferenceImages,
+      strength: rawStrength = 0.7,
+      fusionMode = 'fusion',
     } = req.body as {
       prompt: string;
       negativePrompt?: string;
       model?: string;
-      providerType?: 'pollinations' | 'workers-ai' | 'siliconflow' | 'huggingface' | 'openai-image';
+      providerType?: 'pollinations' | 'aihorde' | 'workers-ai' | 'siliconflow' | 'huggingface' | 'openai-image';
       baseUrl?: string;
       steps?: number;
       guidance?: number;
@@ -1412,12 +1420,18 @@ async function createServer() {
       translate?: boolean;
       accountId?: string;
       apiKey?: string;
+      referenceImages?: Array<{ name?: string; mimeType?: string; dataUrl: string }>;
+      strength?: number;
+      fusionMode?: 'fusion' | 'style' | 'subject';
     };
 
     if (!prompt || !prompt.trim()) {
       res.status(400).json({ error: '请输入画面描述词' });
       return;
     }
+
+    const refImages = sanitizeReferenceImages(rawReferenceImages, 6);
+    const denoisingStrength = Math.min(Math.max(Number(rawStrength) || 0.7, 0.15), 1.0);
 
     const STYLE_SUFFIXES: Record<string, { pos: string; neg: string }> = {
       photorealistic: {
@@ -1452,7 +1466,13 @@ async function createServer() {
 
     const providerType =
       rawProviderType ||
-      (model.startsWith('pollinations:') ? 'pollinations' : model.startsWith('@cf/') ? 'workers-ai' : 'pollinations');
+      (model.startsWith('pollinations:')
+        ? 'pollinations'
+        : model.startsWith('aihorde:')
+        ? 'aihorde'
+        : model.startsWith('@cf/')
+        ? 'workers-ai'
+        : 'pollinations');
 
     // Pre-flight check: reject text-only / unsupported models with clear hint
     const capCheck = validateImageModelCapability(model, providerType);
@@ -1468,6 +1488,8 @@ async function createServer() {
     let appliedW = dimInfo.width;
     let appliedH = dimInfo.height;
     let sizeNote = dimInfo.note || '';
+    let img2imgMode = 'none';
+    let imageRouteLabel: string = providerType;
 
     const seedNum =
       seed !== undefined && String(seed).trim() !== '' && !Number.isNaN(Number(seed))
@@ -1556,11 +1578,110 @@ async function createServer() {
       return '';
     };
 
+    // Real multimodal vision fusion for 1 or >=2 reference images
+    const runMultiImageVisionFusion = async (instruction: string): Promise<string> => {
+      const ai = getGeminiClient();
+      if (ai) {
+        try {
+          const parts: Array<any> = [{ text: instruction }];
+          for (const img of refImages) {
+            parts.push({
+              inlineData: {
+                mimeType: img.mimeType,
+                data: img.base64,
+              },
+            });
+          }
+          const tr = await ai.models.generateContent({
+            model: 'gemini-3.1-flash-lite',
+            contents: [{ role: 'user', parts }],
+            config: {
+              safetySettings: [
+                { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH },
+                { category: HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH },
+                { category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT, threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH },
+                { category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH },
+              ],
+            },
+          });
+          const out = (tr.text || '').trim().replace(/^["']|["']$/g, '');
+          if (out && !isLlmRefusalText(out)) return out;
+        } catch {
+          // fall through to OpenAI-compatible vision
+        }
+      }
+
+      const visionFallbacks: Array<{ url: string; key: string; model: string }> = [];
+      if (process.env.OPENAI_API_KEY) {
+        visionFallbacks.push({
+          url: `${(process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, '')}/chat/completions`,
+          key: process.env.OPENAI_API_KEY,
+          model: 'gpt-4o-mini',
+        });
+      }
+      if (process.env.OPENROUTER_API_KEY) {
+        visionFallbacks.push({
+          url: 'https://openrouter.ai/api/v1/chat/completions',
+          key: process.env.OPENROUTER_API_KEY,
+          model: 'google/gemini-2.0-flash-exp:free',
+        });
+      }
+
+      for (const cfg of visionFallbacks) {
+        try {
+          const content: Array<any> = [{ type: 'text', text: instruction }];
+          for (const img of refImages) {
+            content.push({ type: 'image_url', image_url: { url: img.dataUrl } });
+          }
+          const r = await fetch(cfg.url, {
+            method: 'POST',
+            headers: { authorization: `Bearer ${cfg.key}`, 'content-type': 'application/json' },
+            body: JSON.stringify({
+              model: cfg.model,
+              messages: [{ role: 'user', content }],
+              temperature: 0.35,
+              max_tokens: 320,
+            }),
+            signal: AbortSignal.timeout(15000),
+          });
+          if (r.ok) {
+            const j = (await r.json()) as { choices?: Array<{ message?: { content?: string } }> };
+            const out = (j?.choices?.[0]?.message?.content || '').trim().replace(/^["']|["']$/g, '');
+            if (out && !isLlmRefusalText(out)) return out;
+          }
+        } catch {
+          // continue
+        }
+      }
+      return '';
+    };
+
     try {
-      if (enhanceMode !== 'none') {
+      let visionFusedPrompt = '';
+      if (refImages.length > 0) {
+        const shouldRunVision =
+          refImages.length >= 2 ||
+          providerType === 'pollinations' ||
+          providerType === 'siliconflow' ||
+          providerType === 'huggingface' ||
+          providerType === 'aihorde';
+        if (shouldRunVision) {
+          visionFusedPrompt = await runMultiImageVisionFusion(
+            buildMultiImageFusionInstruction(finalPrompt, refImages.length, fusionMode)
+          );
+          if (visionFusedPrompt) {
+            finalPrompt = visionFusedPrompt;
+            img2imgMode = refImages.length >= 2 ? 'vision-fusion-multi' : 'vision-fusion';
+          } else {
+            img2imgMode = 'no-vision-fallback';
+          }
+        }
+      }
+
+      if (!visionFusedPrompt && enhanceMode !== 'none') {
         if (enhanceMode === 'enhance') {
           const refined = await runPromptTextRefiner(
-            `You are an expert visual prompt engineer for FLUX/SDXL/Kolors.
+            `You are an expert visual prompt engineer for FLUX/SDXL/Kolors/Qwen-Image.
 Translate the following prompt into precise, natural English (or refine it if already English).
 CRITICAL RULES:
 - Strictly preserve EVERY subject, exact count, spatial position, color, action, clothing, and any exact quoted text requested by the user.
@@ -1576,14 +1697,14 @@ User prompt: ${finalPrompt}`
           );
           if (translated) finalPrompt = translated;
         }
+      }
 
-        if (finalNegative && /[\u4e00-\u9fff]/.test(finalNegative)) {
-          const negTranslated = await runPromptTextRefiner(
-            `Translate these image negative prompt exclusions into concise comma-separated English visual quality tags (e.g. blurry, watermark, extra fingers). Output ONLY the English tags:\n${finalNegative}`
-          );
-          if (negTranslated) {
-            finalNegative = sanitizeNegativePromptForSafety(negTranslated);
-          }
+      if (finalNegative && /[\u4e00-\u9fff]/.test(finalNegative) && enhanceMode !== 'none') {
+        const negTranslated = await runPromptTextRefiner(
+          `Translate these image negative prompt exclusions into concise comma-separated English visual quality tags (e.g. blurry, watermark, extra fingers). Output ONLY the English tags:\n${finalNegative}`
+        );
+        if (negTranslated) {
+          finalNegative = sanitizeNegativePromptForSafety(negTranslated);
         }
       }
 
@@ -1597,6 +1718,9 @@ User prompt: ${finalPrompt}`
         res.setHeader('Content-Type', contentType);
         res.setHeader('x-final-prompt', encodeURIComponent(finalPrompt));
         res.setHeader('x-applied-size', `${appliedW}x${appliedH}`);
+        res.setHeader('x-reference-count', String(refImages.length));
+        res.setHeader('x-img2img-mode', img2imgMode);
+        res.setHeader('x-image-route', encodeURIComponent(imageRouteLabel));
         if (sizeNote) {
           res.setHeader('x-size-note', encodeURIComponent(sizeNote));
         }
@@ -1606,6 +1730,106 @@ User prompt: ${finalPrompt}`
         res.send(Buffer.isBuffer(buf) ? buf : Buffer.from(buf));
       };
 
+      const runAiHordeGenerate = async (opts: {
+        hordeModelName: string;
+        promptText: string;
+        negText: string;
+        targetW: number;
+        targetH: number;
+        useSourceImage: boolean;
+      }): Promise<{ ok: true; buf: Buffer | ArrayBuffer; contentType: string } | { ok: false; status: number; bodyText: string }> => {
+        const hordeKey = (apiKey || process.env.AI_HORDE_API_KEY || '0000000000').trim();
+        const combinedPrompt = opts.negText ? `${opts.promptText} ### ${opts.negText}` : opts.promptText;
+        const payload: Record<string, unknown> = {
+          prompt: combinedPrompt,
+          params: {
+            sampler_name: 'k_euler_a',
+            cfg_scale: Math.min(Math.max(Number(guidance) || 7, 1), 20),
+            denoising_strength: denoisingStrength,
+            height: opts.targetH,
+            width: opts.targetW,
+            steps: Math.min(Math.max(Number(steps) || 24, 8), 50),
+            karras: true,
+            n: 1,
+            ...(seedNum !== undefined ? { seed: String(seedNum) } : {}),
+          },
+          models: [opts.hordeModelName],
+          nsfw: false,
+          censor_nsfw: true,
+          trusted_workers: false,
+          slow_workers: true,
+          r2: true,
+        };
+        if (opts.useSourceImage && refImages[0]) {
+          payload.source_image = refImages[0].base64;
+          payload.source_processing = 'img2img';
+        }
+
+        const submitRes = await fetch('https://aihorde.net/api/v2/generate/async', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            apikey: hordeKey,
+            'Client-Agent': 'BCAI-Workbench:2.0:admin',
+          },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!submitRes.ok) {
+          return { ok: false, status: submitRes.status, bodyText: await submitRes.text().catch(() => 'AI Horde 提交失败') };
+        }
+        const submitJson = (await submitRes.json()) as { id?: string; message?: string };
+        const jobId = submitJson?.id;
+        if (!jobId) {
+          return { ok: false, status: 500, bodyText: submitJson?.message || 'AI Horde 未返回任务 ID' };
+        }
+
+        const startedAt = Date.now();
+        const maxWaitMs = 95000;
+        while (Date.now() - startedAt < maxWaitMs) {
+          await new Promise((r) => setTimeout(r, 2500));
+          const chkRes = await fetch(`https://aihorde.net/api/v2/generate/check/${encodeURIComponent(jobId)}`, {
+            headers: { 'Client-Agent': 'BCAI-Workbench:2.0:admin' },
+            signal: AbortSignal.timeout(10000),
+          }).catch(() => null);
+          if (!chkRes || !chkRes.ok) continue;
+          const chk = (await chkRes.json()) as { done?: boolean; faulted?: boolean; is_possible?: boolean; wait_time?: number; queue_position?: number };
+          if (chk.faulted || chk.is_possible === false) {
+            return { ok: false, status: 503, bodyText: `AI Horde 节点当前无法处理 ${opts.hordeModelName} 任务（暂无可用匹配节点或参数受限）` };
+          }
+          if (chk.done) {
+            const stRes = await fetch(`https://aihorde.net/api/v2/generate/status/${encodeURIComponent(jobId)}`, {
+              headers: { 'Client-Agent': 'BCAI-Workbench:2.0:admin' },
+              signal: AbortSignal.timeout(12000),
+            });
+            if (!stRes.ok) {
+              return { ok: false, status: stRes.status, bodyText: '获取 AI Horde 生成结果失败' };
+            }
+            const stJson = (await stRes.json()) as { generations?: Array<{ img?: string; censored?: boolean }> };
+            const gen = stJson?.generations?.[0];
+            if (!gen?.img) {
+              return { ok: false, status: 500, bodyText: 'AI Horde 未返回图像数据' };
+            }
+            if (gen.censored) {
+              return { ok: false, status: 422, bodyText: 'safety content policy censored by worker' };
+            }
+            if (/^https?:\/\//i.test(gen.img)) {
+              const imgRes = await fetch(gen.img, { signal: AbortSignal.timeout(15000) });
+              if (!imgRes.ok) {
+                return { ok: false, status: 502, bodyText: `下载 AI Horde 图像失败 HTTP ${imgRes.status}` };
+              }
+              return { ok: true, buf: await imgRes.arrayBuffer(), contentType: imgRes.headers.get('content-type') || 'image/webp' };
+            }
+            return { ok: true, buf: Buffer.from(gen.img, 'base64'), contentType: 'image/webp' };
+          }
+        }
+        return {
+          ok: false,
+          status: 504,
+          bodyText: `免费节点 ${opts.hordeModelName} 当前排队超过 95 秒（timeout）。可点击重试、配置 AI_HORDE_API_KEY 加速，或切换 Pollinations Sana 极速出图。`,
+        };
+      };
+
       const attemptGenerate = async (opts: {
         promptText: string;
         negText: string;
@@ -1613,9 +1837,94 @@ User prompt: ${finalPrompt}`
         targetH: number;
         omitDims?: boolean;
       }): Promise<{ ok: true; buf: Buffer | ArrayBuffer; contentType: string } | { ok: false; status: number; bodyText: string }> => {
+        // 0. Built-in Community SDXL / Qwen Models (Juggernaut XL, Pony V6 XL, Qwen-Image 2.1, DreamShaper XL)
+        if (providerType === 'aihorde') {
+          const meta = AI_HORDE_MODEL_MAP[model];
+          // Smart route for Qwen-Image 2.1: prefer official Pollinations Gen API if key present, then HF Router if token present, else free AI Horde
+          if (meta?.pollGenModel && process.env.POLLINATIONS_API_KEY) {
+            imageRouteLabel = `pollinations-gen:${meta.pollGenModel}`;
+            const qs = new URLSearchParams({
+              model: meta.pollGenModel,
+              width: String(opts.targetW),
+              height: String(opts.targetH),
+              nologo: 'true',
+              enhance: 'false',
+            });
+            if (seedNum !== undefined) qs.set('seed', String(seedNum));
+            if (opts.negText) qs.set('negative_prompt', opts.negText);
+            qs.set('key', process.env.POLLINATIONS_API_KEY);
+            const genUrl = `https://gen.pollinations.ai/image/${encodeURIComponent(opts.promptText)}?${qs.toString()}`;
+            const upstream = await fetch(genUrl, {
+              headers: { authorization: `Bearer ${process.env.POLLINATIONS_API_KEY}` },
+            });
+            const ctype = (upstream.headers.get('content-type') || '').toLowerCase();
+            if (upstream.ok && ctype.startsWith('image/')) {
+              return { ok: true, buf: await upstream.arrayBuffer(), contentType: ctype };
+            }
+          }
+          if (meta?.hfModel && process.env.HF_TOKEN) {
+            imageRouteLabel = `hf-router:${meta.hfModel}`;
+            const hfRes = await fetch(`https://router.huggingface.co/hf-inference/models/${meta.hfModel}`, {
+              method: 'POST',
+              headers: { authorization: `Bearer ${process.env.HF_TOKEN}`, 'content-type': 'application/json' },
+              body: JSON.stringify({
+                inputs: opts.promptText,
+                parameters: {
+                  ...(opts.negText ? { negative_prompt: opts.negText } : {}),
+                  width: opts.targetW,
+                  height: opts.targetH,
+                  num_inference_steps: Math.min(Math.max(Number(steps) || 24, 1), 50),
+                  guidance_scale: Number(guidance) || 7.5,
+                },
+              }),
+            });
+            const ct = (hfRes.headers.get('content-type') || '').toLowerCase();
+            if (hfRes.ok && (ct.startsWith('image/') || ct.includes('octet-stream'))) {
+              return { ok: true, buf: await hfRes.arrayBuffer(), contentType: ct || 'image/png' };
+            }
+          }
+
+          const hordeName = meta?.hordeName || model.replace(/^aihorde:/, '');
+          imageRouteLabel = `aihorde:${hordeName}`;
+          const useSrc = refImages.length > 0;
+          if (useSrc) {
+            img2imgMode = refImages.length >= 2 && visionFusedPrompt ? 'native+vision-fusion' : 'native';
+          }
+          let hRes = await runAiHordeGenerate({
+            hordeModelName: hordeName,
+            promptText: opts.promptText,
+            negText: opts.negText,
+            targetW: opts.targetW,
+            targetH: opts.targetH,
+            useSourceImage: useSrc,
+          });
+          // Anonymous AI Horde may reject large dimensions without kudos; auto retry at 576x576 / 512x512 aligned to 64
+          if (!hRes.ok && /kudos|resolution|dimension|pixel|576|512|width|height/i.test(hRes.bodyText) && (opts.targetW > 576 || opts.targetH > 576)) {
+            const ratio = opts.targetW / opts.targetH;
+            const retryW = ratio >= 1.2 ? 640 : ratio <= 0.8 ? 448 : 512;
+            const retryH = ratio >= 1.2 ? 448 : ratio <= 0.8 ? 640 : 512;
+            const retryRes = await runAiHordeGenerate({
+              hordeModelName: hordeName,
+              promptText: opts.promptText,
+              negText: opts.negText,
+              targetW: retryW,
+              targetH: retryH,
+              useSourceImage: useSrc,
+            });
+            if (retryRes.ok) {
+              appliedW = retryW;
+              appliedH = retryH;
+              sizeNote = `免费节点匿名额度限制，已自动按同比例缩放为 ${retryW}×${retryH} 生成成功`;
+              hRes = retryRes;
+            }
+          }
+          return hRes;
+        }
+
         // 1. Pollinations Zero-Key Engine
         if (providerType === 'pollinations') {
-          const pollModel = model.replace(/^pollinations:/, '') || 'flux';
+          const pollModel = model.replace(/^pollinations:/, '') || 'sana';
+          imageRouteLabel = `pollinations:${pollModel}`;
           const qs = new URLSearchParams({
             model: pollModel,
             width: String(opts.targetW),
@@ -1628,15 +1937,14 @@ User prompt: ${finalPrompt}`
           if (opts.negText) qs.set('negative_prompt', opts.negText);
           if (process.env.POLLINATIONS_API_KEY) qs.set('key', process.env.POLLINATIONS_API_KEY);
 
+          const pollHeaders = process.env.POLLINATIONS_API_KEY
+            ? { authorization: `Bearer ${process.env.POLLINATIONS_API_KEY}` }
+            : undefined;
           const pollUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(opts.promptText)}?${qs.toString()}`;
-          let upstream = await fetch(pollUrl, {
-            headers: process.env.POLLINATIONS_API_KEY
-              ? { authorization: `Bearer ${process.env.POLLINATIONS_API_KEY}` }
-              : undefined,
-          });
+          let upstream = await fetch(pollUrl, { headers: pollHeaders });
           if (upstream.status >= 500) {
             await new Promise((r) => setTimeout(r, 900));
-            upstream = await fetch(pollUrl);
+            upstream = await fetch(pollUrl, { headers: pollHeaders });
           }
           const ctype = (upstream.headers.get('content-type') || '').toLowerCase();
           if (!upstream.ok || !ctype.startsWith('image/')) {
@@ -1648,24 +1956,26 @@ User prompt: ${finalPrompt}`
 
         // 2. SiliconFlow Kolors
         if (providerType === 'siliconflow') {
-          const token = (apiKey || '').trim();
+          const token = (apiKey || process.env.SILICONFLOW_API_KEY || '').trim();
           if (!token) {
             return { ok: false, status: 400, bodyText: '请在外接绘图配置中填写 SiliconFlow API Key' };
           }
           const target = (baseUrl || 'https://api.siliconflow.cn/v1/images/generations').trim();
           assertSafeExternalUrl(target);
+          imageRouteLabel = `siliconflow:${model || 'Kwai-Kolors/Kolors'}`;
+          const payload: Record<string, unknown> = {
+            model: model || 'Kwai-Kolors/Kolors',
+            prompt: opts.promptText,
+            ...(opts.negText ? { negative_prompt: opts.negText } : {}),
+            image_size: `${opts.targetW}x${opts.targetH}`,
+            num_inference_steps: Math.min(Math.max(Number(steps) || 20, 1), 50),
+            guidance_scale: Number(guidance) || 7.5,
+            ...(seedNum !== undefined ? { seed: seedNum } : {}),
+          };
           const upstream = await fetch(target, {
             method: 'POST',
             headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-            body: JSON.stringify({
-              model: model || 'Kwai-Kolors/Kolors',
-              prompt: opts.promptText,
-              ...(opts.negText ? { negative_prompt: opts.negText } : {}),
-              image_size: `${opts.targetW}x${opts.targetH}`,
-              num_inference_steps: Math.min(Math.max(Number(steps) || 20, 1), 50),
-              guidance_scale: Number(guidance) || 7.5,
-              ...(seedNum !== undefined ? { seed: seedNum } : {}),
-            }),
+            body: JSON.stringify(payload),
           });
           if (!upstream.ok) {
             return { ok: false, status: upstream.status, bodyText: await upstream.text().catch(() => '') };
@@ -1692,7 +2002,7 @@ User prompt: ${finalPrompt}`
 
         // 3. Hugging Face Inference API
         if (providerType === 'huggingface') {
-          const token = (apiKey || '').trim();
+          const token = (apiKey || process.env.HF_TOKEN || '').trim();
           if (!token) {
             return { ok: false, status: 400, bodyText: '请在外接绘图配置中填写 Hugging Face Access Token' };
           }
@@ -1700,6 +2010,7 @@ User prompt: ${finalPrompt}`
           const cleanModel = model.replace(/^\/+/, '');
           const target = cleanBase.endsWith(cleanModel) ? cleanBase : `${cleanBase}/${cleanModel}`;
           assertSafeExternalUrl(target);
+          imageRouteLabel = `huggingface:${cleanModel}`;
           const upstream = await fetch(target, {
             method: 'POST',
             headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
@@ -1724,13 +2035,51 @@ User prompt: ${finalPrompt}`
           return { ok: true, buf: await upstream.arrayBuffer(), contentType: ct || 'image/png' };
         }
 
-        // 4. OpenAI /v1/images/generations Compatible API
+        // 4. OpenAI /v1/images/generations (& /images/edits multi-image!) Compatible API
         if (providerType === 'openai-image') {
-          const token = (apiKey || '').trim();
+          const token = (apiKey || process.env.OPENAI_API_KEY || '').trim();
           if (!token) {
             return { ok: false, status: 400, bodyText: '请在外接绘图配置中填写兼容接口 API Key' };
           }
           const cleanBase = (baseUrl || 'https://api.together.xyz/v1/images/generations').trim().replace(/\/+$/, '');
+          imageRouteLabel = `openai-image:${model}`;
+
+          if (refImages.length > 0 && /\/images\/generations$/i.test(cleanBase) && /gpt-image|dall-e-2/i.test(model)) {
+            const editsTarget = cleanBase.replace(/\/images\/generations$/i, '/images/edits');
+            assertSafeExternalUrl(editsTarget);
+            const form = new FormData();
+            form.append('model', model);
+            form.append('prompt', opts.promptText);
+            form.append('size', `${opts.targetW}x${opts.targetH}`);
+            form.append('n', '1');
+            const imgsToSend = /dall-e-2/i.test(model) ? refImages.slice(0, 1) : refImages;
+            imgsToSend.forEach((ri, idx) => {
+              const bytes = base64ToUint8Array(ri.base64);
+              const ext = ri.mimeType === 'image/jpeg' ? 'jpg' : ri.mimeType === 'image/webp' ? 'webp' : 'png';
+              const blob = new Blob([bytes.buffer as ArrayBuffer], { type: ri.mimeType });
+              form.append(imgsToSend.length > 1 ? 'image[]' : 'image', blob, `ref-${idx + 1}.${ext}`);
+            });
+            const editRes = await fetch(editsTarget, {
+              method: 'POST',
+              headers: { authorization: `Bearer ${token}` },
+              body: form,
+            });
+            if (editRes.ok) {
+              img2imgMode = refImages.length >= 2 ? 'native-multi' : 'native';
+              const ej = (await editRes.json()) as { data?: Array<{ url?: string; b64_json?: string }> };
+              const eb64 = ej?.data?.[0]?.b64_json;
+              if (eb64) return { ok: true, buf: Buffer.from(eb64, 'base64'), contentType: 'image/png' };
+              const eUrl = ej?.data?.[0]?.url;
+              if (eUrl) {
+                assertSafeExternalUrl(eUrl);
+                const imgRes = await fetch(eUrl);
+                if (imgRes.ok) {
+                  return { ok: true, buf: await imgRes.arrayBuffer(), contentType: imgRes.headers.get('content-type') || 'image/png' };
+                }
+              }
+            }
+          }
+
           const target = cleanBase.endsWith('/images/generations') ? cleanBase : `${cleanBase}/images/generations`;
           assertSafeExternalUrl(target);
           const upstream = await fetch(target, {
@@ -1770,9 +2119,10 @@ User prompt: ${finalPrompt}`
           return {
             ok: false,
             status: 400,
-            bodyText: 'Workers AI 需配置 CF_ACCOUNT_ID / CF_API_TOKEN（或先切换至顶部免 Key 的 Pollinations FLUX 免费绘图引擎）。',
+            bodyText: 'Workers AI 需配置 CF_ACCOUNT_ID / CF_API_TOKEN（或先切换至顶部免 Key 的 Pollinations Sana / Juggernaut XL 等免费引擎）。',
           };
         }
+        imageRouteLabel = `workers-ai:${model}`;
 
         const input: Record<string, unknown> = { prompt: opts.promptText, num_steps: steps };
         if (!opts.omitDims && !model.includes('flux-1-schnell')) {
@@ -1786,11 +2136,29 @@ User prompt: ${finalPrompt}`
         }
 
         const cfUrl = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(acc)}/ai/run/${model}`;
-        const upstream = await fetch(cfUrl, {
+        let upstream = await fetch(cfUrl, {
           method: 'POST',
           headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json' },
-          body: JSON.stringify(input),
+          body: JSON.stringify(
+            refImages[0] && /dreamshaper|stable-diffusion/i.test(model)
+              ? {
+                  ...input,
+                  image_b64: refImages[0].base64,
+                  strength: denoisingStrength,
+                }
+              : input
+          ),
         });
+        if (!upstream.ok && refImages[0] && /dreamshaper|stable-diffusion/i.test(model)) {
+          // Graceful fallback if specific Workers AI checkpoint rejects image_b64
+          upstream = await fetch(cfUrl, {
+            method: 'POST',
+            headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json' },
+            body: JSON.stringify(input),
+          });
+        } else if (upstream.ok && refImages[0] && /dreamshaper|stable-diffusion/i.test(model)) {
+          img2imgMode = refImages.length >= 2 && visionFusedPrompt ? 'native+vision-fusion' : 'native';
+        }
         if (!upstream.ok) {
           return { ok: false, status: upstream.status, bodyText: await upstream.text().catch(() => '绘图模型调用失败') };
         }
@@ -1856,6 +2224,261 @@ User prompt: ${finalPrompt}`
     } catch (err: any) {
       res.status(500).json({ error: err?.message || '图像生成失败' });
     }
+  });
+
+  // Real live connectivity & node health probe for ALL image models
+  app.post('/api/image/probe', async (req, res) => {
+    const { externalProviders = [] } = (req.body || {}) as {
+      externalProviders?: Array<{
+        id: string;
+        name: string;
+        providerType: string;
+        baseUrl: string;
+        apiKey: string;
+        accountId?: string;
+        modelId: string;
+        enabled?: boolean;
+      }>;
+    };
+
+    const checkedAt = new Date().toISOString();
+    const statuses: Record<
+      string,
+      {
+        status: 'unconfigured' | 'checking' | 'connected' | 'limited' | 'error';
+        latencyMs?: number;
+        message: string;
+        checkedAt: string;
+        workerCount?: number;
+        etaSeconds?: number;
+        route?: string;
+      }
+    > = {};
+
+    const hasPollKey = Boolean(process.env.POLLINATIONS_API_KEY);
+    const hasHfEnv = Boolean(process.env.HF_TOKEN);
+    const hasCfEnv = Boolean(process.env.CF_ACCOUNT_ID && process.env.CF_API_TOKEN);
+
+    // Run Pollinations Classic, Pollinations Gen, AI Horde models, and CF Workers AI check in parallel
+    const [pollClassicRes, pollGenRes, hordeRes, cfRes] = await Promise.allSettled([
+      (async () => {
+        const t0 = Date.now();
+        const r = await fetch('https://image.pollinations.ai/models', { signal: AbortSignal.timeout(6000) });
+        const list = r.ok ? ((await r.json()) as string[]) : [];
+        return { ok: r.ok, list: Array.isArray(list) ? list : [], latencyMs: Date.now() - t0 };
+      })(),
+      (async () => {
+        const t0 = Date.now();
+        const r = await fetch('https://gen.pollinations.ai/image/models', { signal: AbortSignal.timeout(7000) });
+        const list = r.ok ? ((await r.json()) as Array<any>) : [];
+        return { ok: r.ok, list: Array.isArray(list) ? list : [], latencyMs: Date.now() - t0 };
+      })(),
+      (async () => {
+        const t0 = Date.now();
+        const r = await fetch('https://aihorde.net/api/v2/status/models?type=image&model_state=known', {
+          headers: { 'Client-Agent': 'BCAI-Workbench:2.0:admin' },
+          signal: AbortSignal.timeout(7000),
+        });
+        const list = r.ok ? ((await r.json()) as Array<{ name: string; count?: number; queued?: number; eta?: number }>) : [];
+        return { ok: r.ok, list: Array.isArray(list) ? list : [], latencyMs: Date.now() - t0 };
+      })(),
+      (async () => {
+        if (!hasCfEnv) return { status: 'unconfigured' as const, message: '未配置 CF_ACCOUNT_ID / CF_API_TOKEN（Pages 环境可自动使用 env.AI）', latencyMs: 0 };
+        const t0 = Date.now();
+        const r = await fetch(
+          `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(process.env.CF_ACCOUNT_ID || '')}/ai/models/search?per_page=1`,
+          { headers: { authorization: `Bearer ${process.env.CF_API_TOKEN}` }, signal: AbortSignal.timeout(6000) }
+        );
+        return {
+          status: r.ok ? ('connected' as const) : ('error' as const),
+          message: r.ok ? 'Workers AI 凭证验证连通正常' : `Workers AI 校验失败 HTTP ${r.status}`,
+          latencyMs: Date.now() - t0,
+        };
+      })(),
+    ]);
+
+    const classicOk = pollClassicRes.status === 'fulfilled' && pollClassicRes.value.ok;
+    const classicMs = pollClassicRes.status === 'fulfilled' ? pollClassicRes.value.latencyMs : undefined;
+    const genList = pollGenRes.status === 'fulfilled' && pollGenRes.value.ok ? pollGenRes.value.list : [];
+    const hordeList = hordeRes.status === 'fulfilled' && hordeRes.value.ok ? hordeRes.value.list : [];
+    const hordeMs = hordeRes.status === 'fulfilled' ? hordeRes.value.latencyMs : undefined;
+
+    const findGenModel = (needle: string) =>
+      genList.find(
+        (m: any) =>
+          m?.name === needle ||
+          (Array.isArray(m?.aliases) && m.aliases.includes(needle))
+      );
+
+    // 1. Pollinations Built-ins
+    statuses['pollinations:sana'] = classicOk
+      ? { status: 'connected', latencyMs: classicMs, message: 'Classic 匿名免费直连正常（首选稳定）', checkedAt, route: 'classic' }
+      : { status: 'error', message: 'Pollinations Classic 接口暂不可达', checkedAt };
+
+    for (const [id, alias, classicStable] of [
+      ['pollinations:flux-realism', 'flux-realism', true],
+      ['pollinations:turbo', 'turbo', true],
+      ['pollinations:klein', 'klein', true],
+      ['pollinations:flux', 'flux', false],
+      ['pollinations:flux-anime', 'flux-anime', false],
+      ['pollinations:flux-3d', 'flux-3d', false],
+    ] as Array<[string, string, boolean]>) {
+      if (!classicOk && genList.length === 0) {
+        statuses[id] = { status: 'error', message: 'Pollinations 上游连接超时或不可用', checkedAt };
+        continue;
+      }
+      if (hasPollKey) {
+        const gm = findGenModel(alias);
+        const healthy = !gm || gm?.health?.status !== 'down';
+        statuses[id] = {
+          status: healthy ? 'connected' : 'limited',
+          latencyMs: classicMs,
+          message: healthy ? '已配置 Pollinations Key · 通道健康可用' : `上游节点波动 (${gm?.health?.status || 'degraded'})`,
+          checkedAt,
+          route: 'pollinations-key',
+        };
+      } else if (classicStable) {
+        statuses[id] = {
+          status: 'connected',
+          latencyMs: classicMs,
+          message: '免费通道可达（同 IP 高频可能触发短时限流）',
+          checkedAt,
+          route: 'classic',
+        };
+      } else {
+        statuses[id] = {
+          status: 'limited',
+          latencyMs: classicMs,
+          message: '匿名模式可能限流或自动回退 Sana（配置 POLLINATIONS_API_KEY 更稳）',
+          checkedAt,
+          route: 'classic-limited',
+        };
+      }
+    }
+
+    // 2. Built-in Community Models (Juggernaut XL, Pony V6 XL, Qwen-Image 2.1, DreamShaper XL)
+    for (const [id, meta] of Object.entries(AI_HORDE_MODEL_MAP)) {
+      if (meta.pollGenModel && hasPollKey) {
+        const gm = findGenModel(meta.pollGenModel);
+        statuses[id] = {
+          status: 'connected',
+          latencyMs: pollGenRes.status === 'fulfilled' ? pollGenRes.value.latencyMs : undefined,
+          message: `已连接 Pollinations Key 原生 ${meta.pollGenModel}（支持文/图生图）${gm?.health?.status ? ` · ${gm.health.status}` : ''}`,
+          checkedAt,
+          route: `pollinations-gen:${meta.pollGenModel}`,
+        };
+        continue;
+      }
+      if (hasHfEnv && meta.hfModel) {
+        statuses[id] = {
+          status: 'connected',
+          message: `已检测 HF_TOKEN，优先路由至 ${meta.hfModel}`,
+          checkedAt,
+          route: `hf-router:${meta.hfModel}`,
+        };
+        continue;
+      }
+      const match = hordeList.find((h) => h.name === meta.hordeName);
+      if (!match) {
+        statuses[id] = {
+          status: hordeRes.status === 'fulfilled' && hordeRes.value.ok ? 'error' : 'limited',
+          latencyMs: hordeMs,
+          message:
+            hordeRes.status === 'fulfilled' && hordeRes.value.ok
+              ? `AI Horde 暂无 ${meta.hordeName} 在线免费节点`
+              : 'AI Horde 节点状态接口暂不可达',
+          checkedAt,
+          workerCount: 0,
+        };
+      } else {
+        const cnt = Number(match.count || 0);
+        const eta = Number(match.eta || 0);
+        statuses[id] = {
+          status: cnt <= 0 ? 'error' : eta > 120 ? 'limited' : 'connected',
+          latencyMs: hordeMs,
+          workerCount: cnt,
+          etaSeconds: eta,
+          message:
+            cnt <= 0
+              ? `暂无 ${meta.hordeName} 在线节点`
+              : eta > 120
+              ? `免费节点在线 ${cnt} 个 · 当前排队约 ${eta}s（可配 Key 加速）`
+              : `免费节点在线 ${cnt} 个 · 预计等待 ${eta}s · 支持原生图生图`,
+          checkedAt,
+          route: `aihorde:${meta.hordeName}`,
+        };
+      }
+    }
+
+    // 3. Workers AI built-in models
+    const cfInfo =
+      cfRes.status === 'fulfilled'
+        ? cfRes.value
+        : { status: 'error' as const, message: 'Workers AI 探测异常', latencyMs: 0 };
+    for (const wm of [
+      '@cf/black-forest-labs/flux-1-schnell',
+      '@cf/leonardo/lucid-origin',
+      '@cf/leonardo/phoenix-1.0',
+      '@cf/stabilityai/stable-diffusion-xl-base-1.0',
+      '@cf/bytedance/stable-diffusion-xl-lightning',
+      '@cf/lykon/dreamshaper-8-lcm',
+    ]) {
+      statuses[wm] = {
+        status: cfInfo.status,
+        latencyMs: cfInfo.latencyMs,
+        message: cfInfo.message,
+        checkedAt,
+        route: 'workers-ai',
+      };
+    }
+
+    // 4. External user-configured image providers
+    await Promise.allSettled(
+      externalProviders.slice(0, 12).map(async (ep) => {
+        const extKey = `ext:${ep.id}::${ep.modelId}`;
+        const tok = (ep.apiKey || '').trim();
+        if (!tok) {
+          statuses[extKey] = {
+            status: 'unconfigured',
+            message: '未填写 API Key / Token，点击上方「外接免费绘图 API」配置',
+            checkedAt,
+          };
+          return;
+        }
+        const t0 = Date.now();
+        try {
+          if (ep.providerType === 'huggingface') {
+            const cleanModel = (ep.modelId || '').replace(/^\/+/, '');
+            const r = await fetch(`https://huggingface.co/api/models/${cleanModel}`, {
+              headers: { authorization: `Bearer ${tok}` },
+              signal: AbortSignal.timeout(6000),
+            });
+            statuses[extKey] = r.ok
+              ? { status: 'connected', latencyMs: Date.now() - t0, message: `HF 模型与 Token 验证可用 (${cleanModel})`, checkedAt }
+              : { status: 'error', latencyMs: Date.now() - t0, message: `HF 校验返回 HTTP ${r.status}`, checkedAt };
+            return;
+          }
+          const base = (ep.baseUrl || '').trim().replace(/\/+$/, '');
+          const modelsUrl = base.replace(/\/images\/(generations|edits)$/i, '/models');
+          assertSafeExternalUrl(modelsUrl);
+          const r = await fetch(modelsUrl, {
+            headers: { authorization: `Bearer ${tok}` },
+            signal: AbortSignal.timeout(6000),
+          });
+          if (r.ok) {
+            statuses[extKey] = { status: 'connected', latencyMs: Date.now() - t0, message: '接口鉴权连通正常', checkedAt };
+          } else if (r.status === 401 || r.status === 403) {
+            statuses[extKey] = { status: 'error', latencyMs: Date.now() - t0, message: `API Key 鉴权失败 (HTTP ${r.status})`, checkedAt };
+          } else {
+            statuses[extKey] = { status: 'limited', latencyMs: Date.now() - t0, message: `模型列表接口返回 HTTP ${r.status}（Key 已填写，生图端点待实测）`, checkedAt };
+          }
+        } catch (err: any) {
+          statuses[extKey] = { status: 'error', latencyMs: Date.now() - t0, message: err?.message || '外接端点不可达', checkedAt };
+        }
+      })
+    );
+
+    res.json({ statuses, checkedAt });
   });
 
   // ==========================================

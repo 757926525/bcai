@@ -61,6 +61,7 @@ import {
   PublicConfig,
   RepoInspectionSummary,
   SavedAsset,
+  SelectableAlertModel,
   SyncStatusInfo,
   ThemeId,
   WorkspaceMode,
@@ -431,6 +432,7 @@ export default function App() {
   const [completenessDetail, setCompletenessDetail] = useState<string>('');
   const [limitAlertState, setLimitAlertState] = useState<{
     alert: ModelLimitAlert;
+    selectableModels?: SelectableAlertModel[];
     onRetry?: () => void;
     onContinuePartial?: () => void;
     onSwitchModel?: (modelId: string, providerId?: string) => void;
@@ -976,8 +978,21 @@ export default function App() {
         alert.recommendedProviderId = fallback.providerId;
         alert.recommendedModelLabel = fallback.name;
       }
+      const selectableModels: SelectableAlertModel[] = modelsList.map((m) => {
+        const st = statuses[m.providerId];
+        return {
+          id: m.id,
+          name: m.name,
+          providerId: m.providerId,
+          providerLabel: m.zone === 'original' ? '原生 / 内置模型' : '免费扩展 / 外接模型',
+          status: st?.status || 'unconfigured',
+          statusMessage: st?.message,
+          quotaSummary: m.quotaSummary,
+        };
+      });
       setLimitAlertState({
         alert,
+        selectableModels,
         onContinuePartial: params.hasPartial
           ? () => void handleResumePartial(convId, assistantMsgId)
           : undefined,
@@ -2912,7 +2927,9 @@ export default function App() {
               onPullCloudImages={handlePullCloudImages}
               onShowToast={showToast}
               onOpenAuthModal={() => setAuthModalOpen(true)}
-              onLimitAlert={(alert, handlers) => setLimitAlertState({ alert, ...handlers })}
+              onLimitAlert={(alert, handlers, selectableModels) =>
+                setLimitAlertState({ alert, selectableModels, ...handlers })
+              }
             />
           ) : mode === 'connectors' && isAdmin ? (
             <ConnectorsWorkspace onShowToast={showToast} />
@@ -3212,6 +3229,7 @@ export default function App() {
 
       <ModelLimitModal
         alert={limitAlertState?.alert || null}
+        selectableModels={limitAlertState?.selectableModels}
         onClose={() => setLimitAlertState(null)}
         onContinuePartial={limitAlertState?.onContinuePartial}
         onRetryCurrent={limitAlertState?.onRetry}
